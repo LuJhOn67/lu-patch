@@ -63,6 +63,7 @@ struct Seg {
     region: Vec<[f64; 2]>,
     /// More exclusion rectangles for this clip only: what is not on the surface (a tree in front
     /// of the wall, a game marker). The tracker skips them and no check point is taken there.
+    /// Each is x0, y0, x1, y1 (corners), not x, y, w, h like `track.surface`'s `exclude`.
     #[serde(default)]
     exclude: Vec<[f64; 4]>,
 }
@@ -211,10 +212,10 @@ fn main() {
         "| clip | method | frames | valid % | false lock | median slip (px) | p95 slip (px) | longest outage | recovery frames |\n|---|---|---|---|---|---|---|---|---|\n",
     );
     for (si, seg) in segs.iter().enumerate() {
-        let excl: Vec<[f64; 4]> = excl.iter().chain(&seg.exclude).copied().collect();
         if only.is_some_and(|o| o != si) {
             continue;
         }
+        let excl: Vec<[f64; 4]> = excl.iter().chain(&seg.exclude).copied().collect();
         let t0 = std::time::Instant::now();
         let n = seg.end - seg.start + 1;
         let bb = effectcraft_track::mask::bounds(&seg.region);
