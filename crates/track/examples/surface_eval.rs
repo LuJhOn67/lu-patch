@@ -1,7 +1,8 @@
 //! Measure the planar surface tracker against the old mask tracker on real footage.
 //!
-//! `surface_eval <dir> [--video]` where `<dir>` holds `frames.raw` (rgb24 1920x1080 frames in the
-//! order of `list.txt`) in `cache/`, `segments.json` and `list.txt`. Writes `results/`.
+//! `surface_eval <dir> [--video]` where `<dir>` holds `frames.raw` (rgb24 frames, in the order of
+//! `list.txt`, of the size `segments.json` names; 1920x1080 for a plain list) in `cache/`,
+//! `segments.json` and `list.txt`. Writes `results/`.
 //!
 //! The score never uses the trackers' own features: independent check points are found at full
 //! resolution and re-located by local correlation (see `surface::check_points`). A frame whose
@@ -40,13 +41,15 @@ fn excluded(rects: &[[f64; 4]], p: [f64; 2]) -> bool {
     rects.iter().any(|r| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3])
 }
 
-/// `segments.json`: a plain list of clips (1920 x 1080 at 60 fps, the default exclusion
-/// rectangles), or an object that says how the footage was extracted.
+/// `segments.json` as an object: says how the footage was extracted. (A plain list of clips means
+/// 1920 x 1080 at 60 fps with the default exclusion rectangles.)
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum Config {
-    List(Vec<Seg>),
-    Full { width: usize, height: usize, fps: f64, exclude: Vec<[f64; 4]>, segments: Vec<Seg> },
+struct Config {
+    width: usize,
+    height: usize,
+    fps: f64,
+    exclude: Vec<[f64; 4]>,
+    segments: Vec<Seg>,
 }
 
 #[derive(Deserialize)]
@@ -89,7 +92,8 @@ impl Footage {
             .for_each(|(i, p)| *p = [raw[3 * i] as f32 / 255.0, raw[3 * i + 1] as f32 / 255.0, raw[3 * i + 2] as f32 / 255.0, 1.0]);
         let img = Arc::new(img);
         self.cache.push((n, img.clone()));
-        if self.cache.len() > 8 {
+        // About 0.5 GB of decoded frames at most (an `Image` is 16 bytes a pixel).
+        if self.cache.len() > ((512usize << 20) / (self.w * self.h * 16)).clamp(2, 8) {
             self.cache.remove(0);
         }
         img
@@ -180,10 +184,13 @@ fn main() {
         .map(|j| serde_json::from_str(j).expect("--options: a JSON object of SurfaceOptions"))
         .unwrap_or_default();
     let only: Option<usize> = args.iter().position(|a| a == "--only").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
-    let config: Config = serde_json::from_str(&std::fs::read_to_string(dir.join("segments.json")).expect("segments.json")).expect("parse segments.json");
-    let (w, h, fps, excl, segs) = match config {
-        Config::List(segs) => (1920, 1080, 60.0, EXCLUDE.to_vec(), segs),
-        Config::Full { width, height, fps, exclude, segments } => (width, height, fps, exclude, segments),
+    let text = std::fs::read_to_string(dir.join("segments.json")).expect("segments.json");
+    // Decide by the first character, so a missing field is named by serde instead of "no variant matched".
+    let (w, h, fps, excl, segs) = if text.trim_start().starts_with('[') {
+        (1920, 1080, 60.0, EXCLUDE.to_vec(), serde_json::from_str(&text).expect("segments.json (list of clips)"))
+    } else {
+        let c: Config = serde_json::from_str(&text).expect("segments.json (object: width, height, fps, exclude, segments)");
+        (c.width, c.height, c.fps, c.exclude, c.segments)
     };
     let list: Vec<usize> = std::fs::read_to_string(dir.join("list.txt")).expect("list").split_whitespace().filter_map(|s| s.parse().ok()).collect();
     let mut foot = Footage {
@@ -290,7 +297,7 @@ fn main() {
 fn make_video(foot: &mut Footage, res: &Path, si: usize, seg: &Seg, target: &[[f64; 2]; 4], old: &Score, new: &Score) {
     let out = res.join(format!("compare_{si}.mp4"));
     let cw = 960usize;
-    let ch = cw * foot.h / foot.w;
+    let ch = (cw * foot.h / foot.w) & !1; // yuv420p needs even sizes
     let sc = foot.w as f64 / cw as f64;
     let mut ff = Command::new("ffmpeg")
         .args([
