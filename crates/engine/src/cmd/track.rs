@@ -74,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Planar Surface",
             [],
             None,
-            "{layer?, target: layer, region: [[x,y]..] (tracking polygon, layer px, on the reference frame), corners?: [[x,y]x4] (target corners UL,UR,LR,LL on the same surface; default the polygon's box), ref? (s, default the CTI), start? (s), end? (s), exclude?: [[x,y,w,h]..] (layer px the tracker ignores), pins?: [{time (s), corners: [[x,y]x4]}] (frames you corrected by hand: exact, and trusted references), hideLost?: key the target's Opacity to 0 where the wall is not trustworthy, options?: {cells, perCell, inlierPx, ...}, wait?: block until done}",
+            "{layer?, target: layer, region: [[x,y]..] (tracking polygon, layer px, on the reference frame), corners?: [[x,y]x4] (target corners UL,UR,LR,LL on the same surface; default the polygon's box), ref? (s, default the CTI), start? (s), end? (s), exclude?: [[x,y,w,h]..] (layer px the tracker ignores), pins?: [{time (s), corners: [[x,y]x4]}] (frames you corrected by hand: exact, and trusted references), hideLost? (default on unless the target animates Opacity): key the target's Opacity to 0 where the wall is not trustworthy, options?: {cells, perCell, inlierPx, ...}, wait?: block until done}",
             can_track,
             surface
         ),
@@ -695,7 +695,10 @@ fn surface(s: &mut Session, p: &V) -> Result<V> {
         opts,
         exclude,
     };
-    let info = crate::surface_track::SurfaceInfo { target, times: times.clone(), hide_lost: b_p(p, "hideLost").unwrap_or(false) };
+    // Hiding the letters where the wall is not trusted is the default, unless the target already
+    // animates its Opacity (then it stays the user's to decide).
+    let animated = comp.layer(target).and_then(|l| l.transform()).and_then(|t| t.get("opacity")).is_some_and(|pr| !pr.keys.is_empty());
+    let info = crate::surface_track::SurfaceInfo { target, times: times.clone(), hide_lost: b_p(p, "hideLost").unwrap_or(!animated) };
     let wait = b_p(p, "wait").unwrap_or(false);
     s.start_surface_track(work, info, wait).map_err(EngineError::Other)?;
     let mut out = json!({"frames": times.len(), "start": times[0].seconds(), "end": times.last().map(|t| t.seconds()), "reference": times[ref_frame].seconds(), "running": s.is_surface_tracking(), "progress": s.surface_progress()});
@@ -728,6 +731,7 @@ fn surface_summary(r: &crate::surface_track::SurfaceReport) -> V {
         "longestUntrusted": longest,
         "status": {"tracked": count(F::Tracked), "weak": count(F::Weak), "recovered": count(F::Recovered), "interpolated": count(F::Interpolated), "lost": count(F::Lost), "cut": count(F::Cut), "reference": count(F::Reference)},
         "cuts": r.track.cuts,
+        "skippedPins": r.track.skipped_pins,
     })
 }
 

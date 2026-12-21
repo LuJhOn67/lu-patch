@@ -154,6 +154,17 @@ pub struct FrameSolution {
     pub homography: [[f64; 3]; 3],
 }
 
+/// Most cells per side of the feature grid.
+const MAX_CELLS: usize = 32;
+
+/// A pin the tracker could not use, and why (the correction did not happen).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedPin {
+    pub frame: usize,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SurfaceTrack {
@@ -163,6 +174,8 @@ pub struct SurfaceTrack {
     pub cuts: Vec<usize>,
     /// The features the original reference frame tracks with (layer pixels), for the grid preview.
     pub ref_features: Vec<[f64; 2]>,
+    /// Pins that were not applied.
+    pub skipped_pins: Vec<SkippedPin>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -896,9 +909,10 @@ pub fn track_surface(
     progress: &mut Progress<'_>,
 ) -> Option<SurfaceTrack> {
     let mut opts = opts.clone();
-    opts.cells = opts.cells.map(|c| c.max(1));
-    opts.per_cell = opts.per_cell.max(1);
-    opts.max_refs = opts.max_refs.max(1);
+    // The options come from users and agents: bound them so a huge grid cannot exhaust memory.
+    opts.cells = opts.cells.map(|c| c.clamp(1, MAX_CELLS));
+    opts.per_cell = opts.per_cell.clamp(1, 64);
+    opts.max_refs = opts.max_refs.clamp(1, 32);
     let opts = &opts;
     let (first, last, rf) = (setup.first.min(setup.ref_frame), setup.last.max(setup.ref_frame), setup.ref_frame);
     let (img0, off0) = fetch(rf)?;
@@ -922,18 +936,35 @@ pub fn track_surface(
     run.out[rf - first] = Some((FrameStatus::Reference, ref_sol));
     // Anchors: the reference frame and every usable pin, each with its pose and thumbnail.
     let mut anchors: Vec<(usize, Homography, Vec<f32>, usize)> = vec![(rf, Homography::IDENTITY, base.thumb.clone(), 0)];
+    let mut skipped = vec![];
     for (pf, pc) in &setup.pins {
-        if *pf < first || *pf > last || anchors.iter().any(|a| a.0 == *pf) {
+        let mut skip = |why: &str| skipped.push(SkippedPin { frame: *pf, reason: why.to_string() });
+        if *pf < first || *pf > last {
+            skip("outside the analysed frames");
             continue;
         }
-        let Some(h) = Homography::from_points(target, pc.map(|p| space.plane(p))) else { continue };
-        let Some((img, off)) = (run.fetch)(*pf) else { continue };
+        if anchors.iter().any(|a| a.0 == *pf) {
+            skip(if *pf == rf { "this is the reference frame (move the reference instead)" } else { "another pin is already on this frame" });
+            continue;
+        }
+        let Some(h) = Homography::from_points(target, pc.map(|p| space.plane(p))) else {
+            skip("the corners do not form a valid quadrilateral");
+            continue;
+        };
+        let Some((img, off)) = (run.fetch)(*pf) else {
+            skip("the frame could not be read");
+            continue;
+        };
         if off != space.offset {
+            skip("the frame has another size or offset than the reference");
             continue;
         }
         let pp = prep(&img, off, factor);
         let ex = |q: [f64; 2]| exclude(*pf, space.layer(q));
-        let Some(r) = run.cx.make_ref(&pp, &h, &ex) else { continue };
+        let Some(r) = run.cx.make_ref(&pp, &h, &ex) else {
+            skip("not enough detail on this frame to trust it as a reference");
+            continue;
+        };
         run.refs.push(r);
         let n_feat = run.refs.last().map_or(0, |r| r.feats.len());
         run.out[*pf - first] = Some((FrameStatus::Reference, Solved { h, features: n_feat, inliers: n_feat, cells: 12, rms: 0.0, conf: 1.0 }));
@@ -954,7 +985,9 @@ pub fn track_surface(
     if !run.fill_gaps(first, progress) {
         return None;
     }
-    Some(run.finish(setup, factor))
+    let mut track = run.finish(setup, factor);
+    track.skipped_pins = skipped;
+    Some(track)
 }
 
 impl Run<'_> {
@@ -1084,7 +1117,7 @@ impl Run<'_> {
         cuts.sort_unstable();
         cuts.dedup();
         let ref_features = self.refs.first().map(|r| r.feats.iter().map(|f| sp.layer(f.s)).collect()).unwrap_or_default();
-        SurfaceTrack { ref_frame: setup.ref_frame, analysis_factor: factor, frames, cuts, ref_features }
+        SurfaceTrack { ref_frame: setup.ref_frame, analysis_factor: factor, frames, cuts, ref_features, skipped_pins: vec![] }
     }
 
     /// Zero-phase Savitzky–Golay (window 5, quadratic) on the four probe points of each run of
@@ -1420,5 +1453,41 @@ mod tests {
         });
         assert!(want.fold(0.0, f64::max) < 1.5, "frame 11 does not follow the pin");
         assert!(err(&t, 0, gentle) < 0.05, "the pin moved the reference frame");
+    }
+
+    fn setup_with(pins: Vec<(usize, [[f64; 2]; 4])>) -> SurfaceSetup {
+        SurfaceSetup {
+            ref_frame: 0,
+            first: 0,
+            last: 11,
+            region: vec![[60.0, 35.0], [250.0, 35.0], [250.0, 135.0], [60.0, 135.0]],
+            corners: [[80.0, 60.0], [150.0, 60.0], [150.0, 90.0], [80.0, 90.0]],
+            pins,
+        }
+    }
+
+    #[test]
+    fn pins_that_cannot_be_used_are_reported_not_dropped() {
+        let quad = [[80.0, 60.0], [150.0, 60.0], [150.0, 90.0], [80.0, 90.0]];
+        // Frames 5..8 are black: a pin there has nothing to match. A pin on the reference frame is no correction.
+        let shot = Shot { flicker: false, sparks: false, black: 5..9, cut_at: None, pose: gentle };
+        let mut fetch = |t: usize| -> Option<(Arc<Image>, [f64; 2])> { Some((Arc::new(shot.frame(t)), [0.0; 2])) };
+        let opts = SurfaceOptions { analysis_side: 320, ..Default::default() };
+        let pins = vec![(6, quad), (0, quad), (99, quad)];
+        let t = track_surface(&setup_with(pins), &opts, &mut fetch, &|_, _| false, &mut |_, _| true).expect("a track");
+        let mut frames: Vec<usize> = t.skipped_pins.iter().map(|p| p.frame).collect();
+        frames.sort_unstable();
+        assert_eq!(frames, vec![0, 6, 99], "{:?}", t.skipped_pins);
+        assert!(t.skipped_pins.iter().all(|p| !p.reason.is_empty()));
+    }
+
+    #[test]
+    fn a_huge_feature_grid_is_bounded() {
+        let shot = Shot { flicker: false, sparks: false, black: 0..0, cut_at: None, pose: gentle };
+        let mut fetch = |t: usize| -> Option<(Arc<Image>, [f64; 2])> { Some((Arc::new(shot.frame(t)), [0.0; 2])) };
+        let opts = SurfaceOptions { analysis_side: 320, cells: [100_000, 100_000], per_cell: 1_000_000, max_refs: usize::MAX, ..Default::default() };
+        // Without a bound this asks for tens of gigabytes; with it the track simply runs.
+        let t = track_surface(&setup_with(vec![]), &opts, &mut fetch, &|_, _| false, &mut |_, _| true).expect("a track");
+        assert_eq!(t.frames.len(), 12);
     }
 }

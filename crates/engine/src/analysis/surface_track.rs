@@ -165,8 +165,13 @@ pub(crate) fn write_track(p: &mut Project, cid: ItemId, source: LayerId, info: &
         }
     }
     fx.children.push(g.into());
+    // Only the edges of each hidden stretch are keyed (and the ends): a key on every frame would
+    // bury the layer's own Opacity animation under copies of itself.
+    let n = visibility.len();
+    let edges = (0..n).filter(|&i| i == 0 || i + 1 == n || visibility[i].1 != visibility[i - 1].1 || visibility[i].1 != visibility[i + 1].1);
+    let edges: Vec<_> = edges.map(|i| visibility[i]).collect();
     if let Some(tr) = layer.transform_mut() {
-        for (t, visible, old) in &visibility {
+        for (t, visible, old) in &edges {
             if let Some(pr) = tr.get_mut("opacity") {
                 effectcraft_keyframe::set_key(&mut pr.keys, Keyframe::new(*t, Value::Scalar(if *visible { *old } else { 0.0 })));
             }
@@ -233,6 +238,9 @@ impl Session {
                 Ok(keyed) => {
                     let lost = track.frames.iter().filter(|f| !f.visible).count();
                     msg = format!("Tracked the surface over {} frame(s) in {:.1} s: {keyed} keyed, {lost} not trustworthy", track.frames.len(), st.elapsed);
+                    if !track.skipped_pins.is_empty() {
+                        msg += &format!("; {} pin(s) could not be used", track.skipped_pins.len());
+                    }
                     self.surface_last = Some(SurfaceReport {
                         comp: job.comp.0,
                         layer: job.layer.0,

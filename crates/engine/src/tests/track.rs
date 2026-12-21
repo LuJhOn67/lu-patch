@@ -482,3 +482,24 @@ fn surface_track_refuses_a_bad_request_and_a_featureless_polygon() {
     assert!(err.contains("trackable detail"), "{err}");
     assert!(s.active_comp().unwrap().layer(solid).unwrap().effects().is_none_or(|fx| fx.groups().next().is_none()));
 }
+
+#[test]
+fn surface_track_hides_the_letters_while_the_wall_is_out_of_sight_and_reports_a_useless_pin() {
+    // Frames 5..=8 are black: the wall cannot be followed there.
+    let (mut s, clip, solid) = setup(|f| if (5..=8).contains(&f) { Image::new(W, H) } else { drifting_wall_frame(f) });
+    let region = [[60.0, 40.0], [260.0, 40.0], [260.0, 200.0], [60.0, 200.0]];
+    let corners = [[110.0, 90.0], [210.0, 90.0], [210.0, 150.0], [110.0, 150.0]];
+    let pins = json!([{"time": 6.0 / FPS as f64, "corners": corners}]);
+    let r = s
+        .execute(
+            "track.surface",
+            json!({"layer": clip.0, "target": solid.0, "region": region, "corners": corners, "pins": pins, "end": 12.0 / FPS as f64, "wait": true}),
+        )
+        .unwrap();
+    assert_eq!(r["summary"]["skippedPins"][0]["frame"], 6, "{r}");
+    let l = s.active_comp().unwrap().layer(solid).unwrap().clone();
+    let opacity = l.transform().unwrap().get("opacity").unwrap();
+    assert!(opacity.value_at(frame_time(6)).as_f64() < 1.0, "the letters stay visible in the blackout");
+    assert!(opacity.value_at(frame_time(2)).as_f64() > 99.0, "the letters are hidden where the wall is followed");
+    assert!(opacity.keys.len() < 10, "a key on every frame: {}", opacity.keys.len());
+}
