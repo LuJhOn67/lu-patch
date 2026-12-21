@@ -730,7 +730,7 @@ fn surface_export(s: &mut Session, p: &V) -> Result<V> {
     let mut out = json!({"summary": surface_summary(r), "report": r});
     if let Some(path) = str_p(p, "path") {
         let text = serde_json::to_string_pretty(&out).map_err(|e| EngineError::Other(e.to_string()))?;
-        s.services.write_file(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("cannot write {path}: {e}")))?;
+        s.write_output(path, text.as_bytes())?;
         out = json!({"path": path, "summary": out["summary"]});
     }
     Ok(out)
