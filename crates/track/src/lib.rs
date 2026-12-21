@@ -30,6 +30,7 @@ pub mod roto;
 pub mod solve;
 pub mod stabilize;
 pub mod subspace;
+pub mod surface;
 
 use effectcraft_raster::Image;
 use rayon::prelude::*;
