@@ -296,6 +296,9 @@ impl Session {
         self.track_job = None;
         self.stop_mask_track();
         self.mask_job = None;
+        self.stop_surface_track();
+        self.surface_job = None;
+        self.surface_last = None;
         self.stop_warp();
         self.warp_job = None;
         self.warp_pending.clear();

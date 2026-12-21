@@ -347,6 +347,10 @@ impl EffectcraftApp {
             self.session.poll_mask_track();
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
+        if self.session.surface_job.is_some() {
+            self.session.poll_surface_track();
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         // Background tasks (Content-Aware Fill, Scene Edit Detection, imports).
         if !self.session.tasks.is_empty() {
             self.session.poll_jobs();

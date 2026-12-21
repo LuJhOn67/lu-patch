@@ -41,6 +41,7 @@ pub use analysis::camera_track;
 pub use analysis::mask_track;
 pub use analysis::models;
 pub use analysis::roto;
+pub use analysis::surface_track;
 pub use analysis::tracking;
 pub use analysis::warp;
 pub use background::jobs;
@@ -172,6 +173,12 @@ pub struct Session {
     pub track_job: Option<tracking::TrackJob>,
     /// The running (or finished, not yet polled) mask track.
     pub mask_job: Option<mask_track::MaskTrackJob>,
+    /// The running (or finished, not yet polled) Planar Surface track.
+    pub surface_job: Option<surface_track::SurfaceJob>,
+    /// The last finished Planar Surface track (for `track.surfaceExport`).
+    pub surface_last: Option<surface_track::SurfaceReport>,
+    /// Why the last Planar Surface track wrote nothing (`None` after a success).
+    pub surface_error: Option<String>,
     /// The running (or finished, not yet polled) Warp Stabilizer analysis.
     pub warp_job: Option<warp::WarpJob>,
     /// Warp Stabilizers waiting for (re-)analysis: (comp, layer, effect uid).
@@ -480,6 +487,9 @@ impl Default for Session {
             last_render_item: None,
             track_job: None,
             mask_job: None,
+            surface_job: None,
+            surface_last: None,
+            surface_error: None,
             warp_job: None,
             warp_pending: vec![],
             camera_job: None,

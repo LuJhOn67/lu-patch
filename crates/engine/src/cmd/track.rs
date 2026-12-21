@@ -69,7 +69,19 @@ pub fn specs() -> Vec<CommandSpec> {
             has_track,
             analyze
         ),
-        cmd!("track.stop", "Stop Analysis", [], None, "{}", is_tracking, |s, _| Ok(json!({"stopped": s.stop_track() | s.stop_mask_track() | s.stop_warp()}))),
+        cmd!(
+            "track.surface",
+            "Track Planar Surface",
+            [],
+            None,
+            "{layer?, target: layer, region: [[x,y]..] (tracking polygon, layer px, on the reference frame), corners?: [[x,y]x4] (target corners UL,UR,LR,LL on the same surface; default the polygon's box), ref? (s, default the CTI), start? (s), end? (s), exclude?: [[x,y,w,h]..] (layer px the tracker ignores), hideLost?: key the target's Opacity to 0 where the wall is not trustworthy, options?: {cells, perCell, inlierPx, ...}, wait?: block until done}",
+            can_track,
+            surface
+        ),
+        cmd!("track.surfaceExport", "Export Surface Track", [], None, "{path?: write the JSON there}", has_surface, surface_export),
+        cmd!("track.stop", "Stop Analysis", [], None, "{}", is_tracking, |s, _| Ok(
+            json!({"stopped": s.stop_track() | s.stop_mask_track() | s.stop_warp() | s.stop_surface_track()})
+        )),
         cmd!("track.apply", "Apply", [], None, "{layer?, tracker?, dimensions?: xy|x|y}", has_track, apply),
         cmd!("track.reset", "Reset", [], None, "{layer?, tracker?}", has_track, reset),
         cmd!("track.delete", "Delete Tracker", [], None, "{layer?, tracker?}", has_track, delete),
@@ -100,12 +112,20 @@ fn has_prop_selected(s: &Session) -> std::result::Result<(), String> {
     if s.state.selected_props.is_empty() { Err("select a property to track".into()) } else { Ok(()) }
 }
 
+fn has_surface(s: &Session) -> std::result::Result<(), String> {
+    if s.surface_last.is_some() { Ok(()) } else { Err("track a planar surface first (track.surface)".into()) }
+}
+
 fn has_track(s: &Session) -> std::result::Result<(), String> {
     current(s, &json!({}), "track").map(|_| ()).map_err(|e| e.to_string().replace("invalid parameters for `track`: ", ""))
 }
 
 fn is_tracking(s: &Session) -> std::result::Result<(), String> {
-    if s.is_tracking() || s.is_mask_tracking() || s.is_warp_analyzing() { Ok(()) } else { Err("no track analysis is running".into()) }
+    if s.is_tracking() || s.is_mask_tracking() || s.is_warp_analyzing() || s.is_surface_tracking() {
+        Ok(())
+    } else {
+        Err("no track analysis is running".into())
+    }
 }
 
 // ---------- addressing ----------
@@ -567,9 +587,10 @@ fn delete(s: &mut Session, p: &V) -> Result<V> {
 fn status(s: &mut Session, p: &V) -> Result<V> {
     s.poll_track();
     s.poll_mask_track();
+    s.poll_surface_track();
     let progress = s.track_progress();
     let cur = current(s, p, "track.status").ok();
-    let mut out = json!({"running": s.is_tracking() || s.is_mask_tracking(), "progress": progress, "mask": s.mask_track_progress(), "maskMethod": s.state.mask_track_method.id()});
+    let mut out = json!({"running": s.is_tracking() || s.is_mask_tracking() || s.is_surface_tracking(), "surface": s.surface_progress(), "surfaceError": s.surface_error, "progress": progress, "mask": s.mask_track_progress(), "maskMethod": s.state.mask_track_method.id()});
     if let Some((cid, lid, uid)) = cur
         && let Some(layer) = s.project.comp(cid).and_then(|c| c.layer(lid))
         && let Some((g, st)) = layer.tracker(uid)
@@ -586,6 +607,131 @@ fn status(s: &mut Session, p: &V) -> Result<V> {
         out["layer"] = json!(lid.0);
         out["tracker"] = json!({"uid": uid, "name": g.name, "settings": st, "points": points});
         out["trackers"] = json!(trackers);
+    }
+    Ok(out)
+}
+
+// ---------- planar surface ----------
+
+fn points_p(p: &V, k: &str) -> Option<Vec<[f64; 2]>> {
+    p.get(k)?.as_array()?.iter().map(|q| q.as_array().filter(|a| a.len() == 2).and_then(|a| Some([a[0].as_f64()?, a[1].as_f64()?]))).collect()
+}
+
+/// The surface the polygon `region` encloses on the reference frame, followed through the layer
+/// and pinned to `target` with a keyed Corner Pin once the analysis is done.
+fn surface(s: &mut Session, p: &V) -> Result<V> {
+    const C: &str = "track.surface";
+    let (cid, lid) = layer_p(s, p, C)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
+    let target = match p.get("target") {
+        Some(v) => resolve_layer(comp, v).ok_or_else(|| bad(C, format!("no layer {v} for `target`")))?,
+        None => return Err(bad(C, "`target`: the layer to pin to the surface")),
+    };
+    if target == lid {
+        return Err(bad(C, "`target` must be another layer than the one tracked"));
+    }
+    let region = points_p(p, "region").filter(|r| r.len() >= 3).ok_or_else(|| bad(C, "`region`: at least 3 points [[x,y],..] in layer pixels"))?;
+    let corners = match p.get("corners") {
+        Some(_) => points_p(p, "corners").filter(|c| c.len() == 4).ok_or_else(|| bad(C, "`corners`: 4 points [[x,y],..] (UL, UR, LR, LL)"))?,
+        None => {
+            let (lo, hi) =
+                region.iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(lo, hi), q| ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])]));
+            vec![lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]]
+        }
+    };
+    let exclude: Vec<[f64; 4]> = match p.get("exclude") {
+        None => vec![],
+        Some(v) => v
+            .as_array()
+            .and_then(|a| {
+                a.iter()
+                    .map(|r| r.as_array().filter(|r| r.len() == 4).and_then(|r| Some([r[0].as_f64()?, r[1].as_f64()?, r[2].as_f64()?, r[3].as_f64()?])))
+                    .collect()
+            })
+            .ok_or_else(|| bad(C, "`exclude`: rectangles [[x,y,w,h],..] in layer pixels"))?,
+    };
+    let opts: effectcraft_track::surface::SurfaceOptions = match p.get("options") {
+        Some(o) => serde_json::from_value(o.clone()).map_err(|e| bad(C, format!("options: {e}")))?,
+        None => Default::default(),
+    };
+    let fd = comp.frame_duration();
+    let snap = |k: &str| f_p(p, k).map(|v| comp.frame_rate.snap_nearest(Tick::from_seconds_f64(v)));
+    let now = comp.frame_rate.snap_nearest(if s.state.active_comp == Some(cid) { s.time() } else { Tick::ZERO });
+    let reference = snap("ref").unwrap_or(now);
+    let times = analysis_times(comp, layer, Direction::Forward, layer.in_point.max(Tick::ZERO), snap("start"), snap("end"));
+    let ref_frame = times
+        .iter()
+        .position(|t| (t.seconds() - reference.seconds()).abs() * 2.0 <= fd.seconds())
+        .ok_or_else(|| bad(C, "`ref` (the reference frame) is outside the analysed range"))?;
+    if times.len() < 2 {
+        return Err(bad(C, "nothing to analyze (at the layer's end)"));
+    }
+    let setup = effectcraft_track::surface::SurfaceSetup {
+        ref_frame,
+        first: 0,
+        last: times.len() - 1,
+        region,
+        corners: [corners[0], corners[1], corners[2], corners[3]],
+    };
+    let work = crate::surface_track::SurfaceWork {
+        project: s.project.clone(),
+        footage: s.footage.clone(),
+        expr: s.expr.clone(),
+        cache: s.layer_cache.clone(),
+        comp: cid,
+        layer: lid,
+        times: times.clone(),
+        setup,
+        opts,
+        exclude,
+    };
+    let info = crate::surface_track::SurfaceInfo { target, times: times.clone(), hide_lost: b_p(p, "hideLost").unwrap_or(false) };
+    let wait = b_p(p, "wait").unwrap_or(false);
+    s.start_surface_track(work, info, wait).map_err(EngineError::Other)?;
+    let mut out = json!({"frames": times.len(), "start": times[0].seconds(), "end": times.last().map(|t| t.seconds()), "reference": times[ref_frame].seconds(), "running": s.is_surface_tracking(), "progress": s.surface_progress()});
+    if let Some(e) = s.surface_error.clone().filter(|_| !s.is_surface_tracking()) {
+        return Err(EngineError::Other(e));
+    }
+    if let Some(r) = &s.surface_last
+        && !s.is_surface_tracking()
+    {
+        out["summary"] = surface_summary(r);
+    }
+    Ok(out)
+}
+
+/// Counts per status, the share of trusted frames and the longest run without one.
+fn surface_summary(r: &crate::surface_track::SurfaceReport) -> V {
+    let n = r.track.frames.len();
+    let visible = r.track.frames.iter().filter(|f| f.visible).count();
+    let (mut run, mut longest) = (0usize, 0usize);
+    for f in &r.track.frames {
+        run = if f.visible { 0 } else { run + 1 };
+        longest = longest.max(run);
+    }
+    let count = |st: effectcraft_track::surface::FrameStatus| r.track.frames.iter().filter(|f| f.status == st).count();
+    use effectcraft_track::surface::FrameStatus as F;
+    json!({
+        "frames": n,
+        "trusted": visible,
+        "trustedShare": if n == 0 { 0.0 } else { visible as f64 / n as f64 },
+        "longestUntrusted": longest,
+        "status": {"tracked": count(F::Tracked), "weak": count(F::Weak), "recovered": count(F::Recovered), "interpolated": count(F::Interpolated), "lost": count(F::Lost), "cut": count(F::Cut), "reference": count(F::Reference)},
+        "cuts": r.track.cuts,
+    })
+}
+
+/// The last surface track as JSON: per frame the status, confidence, inlier counts and the four
+/// corners (layer pixels), plus a summary. With `path` it is also written there.
+fn surface_export(s: &mut Session, p: &V) -> Result<V> {
+    s.poll_surface_track();
+    let r = s.surface_last.as_ref().ok_or_else(|| bad("track.surfaceExport", "track a planar surface first"))?;
+    let mut out = json!({"summary": surface_summary(r), "report": r});
+    if let Some(path) = str_p(p, "path") {
+        let text = serde_json::to_string_pretty(&out).map_err(|e| EngineError::Other(e.to_string()))?;
+        s.services.write_file(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("cannot write {path}: {e}")))?;
+        out = json!({"path": path, "summary": out["summary"]});
     }
     Ok(out)
 }

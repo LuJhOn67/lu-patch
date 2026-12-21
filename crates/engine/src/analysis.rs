@@ -4,5 +4,6 @@ pub mod job;
 pub mod mask_track;
 pub mod models;
 pub mod roto;
+pub mod surface_track;
 pub mod tracking;
 pub mod warp;

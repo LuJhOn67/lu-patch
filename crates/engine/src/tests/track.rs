@@ -402,3 +402,76 @@ fn expression_errors_evaluate_footage_sampling_expressions_with_the_footage_sour
     let (s, cid, _) = sampling_clip();
     assert_eq!(s.expression_errors(cid), Vec::<serde_json::Value>::new());
 }
+
+/// Frame `f` shows the texture under a perspective that grows from the identity over 12 frames.
+fn drifting_wall(f: u32) -> Homography {
+    let end = [[1.04, 0.05, 6.0], [-0.03, 0.97, 4.0], [0.00012, -0.00008, 1.0]];
+    let k = f as f64 / 12.0;
+    let mut m = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let id = if i == j { 1.0 } else { 0.0 };
+            m[i][j] = id + (end[i][j] - id) * k;
+        }
+    }
+    Homography(m)
+}
+
+fn drifting_wall_frame(f: u32) -> Image {
+    let h = drifting_wall(f);
+    let src = [[0.0, 0.0], [W as f64, 0.0], [0.0, H as f64], [W as f64, H as f64]];
+    let back = Homography::from_points(src.map(|q| h.apply(q)), src).unwrap();
+    let mut img = Image::new(W, H);
+    for y in 0..H {
+        for x in 0..W {
+            let q = back.apply([x as f64 + 0.5, y as f64 + 0.5]);
+            let v = texture(q[0], q[1], 11);
+            img.set(x, y, [v, v, v, 1.0]);
+        }
+    }
+    img
+}
+
+#[test]
+fn surface_track_pins_corners_apart_from_the_polygon_exports_and_undoes() {
+    let (mut s, clip, solid) = setup(drifting_wall_frame);
+    // The polygon wraps the wall's detail; the corners (UL, UR, LR, LL) sit inside it but are separate.
+    let region = [[60.0, 40.0], [260.0, 40.0], [260.0, 200.0], [60.0, 200.0]];
+    let corners = [[110.0, 90.0], [210.0, 90.0], [210.0, 150.0], [110.0, 150.0]];
+    let r = s
+        .execute("track.surface", json!({"layer": clip.0, "target": solid.0, "region": region, "corners": corners, "end": 12.0 / FPS as f64, "wait": true}))
+        .unwrap();
+    assert_eq!(r["frames"], 13);
+    assert!(r["summary"]["trustedShare"].as_f64().unwrap() > 0.9, "{r}");
+    let fx = s.active_comp().unwrap().layer(solid).unwrap().effects().unwrap().groups().next().unwrap().clone();
+    assert_eq!(fx.match_id, "ec.distort.cornerpin");
+    // The solid is 100 × 100, centred: comp = layer + (110, 70). Corner Pin order is UL, UR, LL, LR.
+    for (m, i) in [("ul", 0), ("ur", 1), ("ll", 3), ("lr", 2)] {
+        let p = fx.get(m).unwrap();
+        assert_eq!(p.keys.len(), 13);
+        for f in [0, 6, 12] {
+            let want = drifting_wall(f).apply(corners[i]);
+            let got = p.value_at(frame_time(f)).as_vec2();
+            assert!(dist([got[0] + 110.0, got[1] + 70.0], want) < 1.0, "{m} frame {f}: {got:?} vs {want:?}");
+        }
+    }
+    let e = s.execute("track.surfaceExport", json!({})).unwrap();
+    let frames = e["report"]["track"]["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 13);
+    assert!(frames.iter().all(|f| f["visible"] == true && f["confidence"].as_f64().unwrap() > 0.3));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.active_comp().unwrap().layer(solid).unwrap().effects().is_none_or(|fx| fx.groups().next().is_none()), "undo left the Corner Pin");
+}
+
+#[test]
+fn surface_track_refuses_a_bad_request_and_a_featureless_polygon() {
+    let (mut s, clip, solid) = setup(|_| Image::new(W, H));
+    let ok = json!({"layer": clip.0, "target": solid.0, "region": [[60, 40], [260, 40], [260, 200]], "end": 4.0 / FPS as f64, "wait": true});
+    for bad in [json!({"target": solid.0}), json!({"target": clip.0, "region": [[0, 0], [9, 0], [9, 9]]}), json!({"region": [[0, 0], [9, 0]]})] {
+        assert!(s.execute("track.surface", bad).is_err());
+    }
+    // A flat frame has nothing to follow: an error, and no Corner Pin is written.
+    let err = s.execute("track.surface", ok).unwrap_err().to_string();
+    assert!(err.contains("trackable detail"), "{err}");
+    assert!(s.active_comp().unwrap().layer(solid).unwrap().effects().is_none_or(|fx| fx.groups().next().is_none()));
+}

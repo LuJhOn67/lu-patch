@@ -406,13 +406,13 @@ impl Dims {
     }
 }
 
-fn apply_m(m: &Mat3, p: [f64; 2]) -> [f64; 2] {
+pub(crate) fn apply_m(m: &Mat3, p: [f64; 2]) -> [f64; 2] {
     let q = m.apply(vec2(p[0], p[1]));
     [q.x, q.y]
 }
 
 /// Parent space of a layer (comp space when unparented), as a 2D matrix from comp space.
-fn comp_to_parent(ctx: &EvalCtx, layer: &Layer) -> Mat3 {
+pub(crate) fn comp_to_parent(ctx: &EvalCtx, layer: &Layer) -> Mat3 {
     match layer.parent.and_then(|p| ctx.comp.layer(p)) {
         Some(p) => ctx.layer_to_comp(p).0.inverse().unwrap_or(Mat3::IDENTITY),
         None => Mat3::IDENTITY,
