@@ -89,7 +89,7 @@ impl Default for SurfaceOptions {
             max_gap: 30,
             cut_mad: 0.2,
             smooth_px: 0.8,
-            max_refs: 8,
+            max_refs: 16,
         }
     }
 }
@@ -442,6 +442,10 @@ fn quad_area(q: &[[f64; 2]; 4]) -> f64 {
     0.5 * (0..4).map(|i| q[i][0] * q[(i + 1) % 4][1] - q[(i + 1) % 4][0] * q[i][1]).sum::<f64>()
 }
 
+fn map_with(h: &Homography, pts: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    pts.iter().map(|p| h.apply(*p)).collect()
+}
+
 fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
@@ -477,40 +481,52 @@ impl Ctx {
         self.quad.iter().map(|p| dist(a.apply(*p), b.apply(*p))).sum::<f64>() / 4.0
     }
 
+    /// Whether `h` puts the user's polygon and target corners somewhere believable: in front of
+    /// the camera, not flipped, not folded, not stretched into a sliver, and not a jump from
+    /// the previous pose. Only the points the user drew count; the surface's far-away parts may
+    /// legitimately sit beyond the horizon.
     fn quad_ok(&self, h: &Homography, prev: Option<&Homography>) -> bool {
-        let q = self.map_quad(h);
-        if !q.iter().flatten().all(|v| v.is_finite()) {
+        let m = &h.0;
+        // A matrix is only defined up to sign, so "in front" means every point has the same sign.
+        let w = |p: &[f64; 2]| m[2][0] * p[0] + m[2][1] * p[1] + m[2][2];
+        let sign = w(&self.region[0]).signum();
+        if !self.region.iter().chain(&self.target).all(|p| w(p) * sign > 1e-6) {
             return false;
         }
-        let base = quad_area(&self.quad);
-        let area = quad_area(&q);
-        // Same winding as the reference (no flip), convex, and not a sliver.
-        if area * base <= 0.0 {
+        let map = |pts: &[[f64; 2]]| -> Vec<[f64; 2]> { pts.iter().map(|p| h.apply(*p)).collect() };
+        let (poly, t) = (map(&self.region), map(&self.target));
+        if !poly.iter().chain(&t).flatten().all(|v| v.is_finite()) {
             return false;
         }
-        let sign = base.signum();
-        if (0..4).any(|i| cross(q[i], q[(i + 1) % 4], q[(i + 2) % 4]) * sign <= 0.0) {
+        let area = |p: &[[f64; 2]]| 0.5 * (0..p.len()).map(|i| p[i][0] * p[(i + 1) % p.len()][1] - p[(i + 1) % p.len()][0] * p[i][1]).sum::<f64>();
+        let (base, a) = (area(&self.region), area(&poly));
+        if a * base <= 0.0 || !(0.02..=40.0).contains(&(a / base)) {
             return false;
         }
-        let ratio = area / base;
-        if !(0.02..=40.0).contains(&ratio) {
+        let tq = [t[0], t[1], t[2], t[3]];
+        let sign = quad_area(&self.target_quad()).signum();
+        if (0..4).any(|i| cross(tq[i], tq[(i + 1) % 4], tq[(i + 2) % 4]) * sign <= 0.0) {
             return false;
         }
-        let e = |i: usize| dist(q[i], q[(i + 1) % 4]);
+        let e = |i: usize| dist(tq[i], tq[(i + 1) % 4]);
         let stretch = |a: f64, b: f64| a.max(b) / a.min(b).max(1e-9);
-        if stretch(e(0), e(2)) > 3.5 || stretch(e(1), e(3)) > 3.5 {
+        if stretch(e(0), e(2)) > 6.0 || stretch(e(1), e(3)) > 6.0 {
             return false;
         }
         if let Some(p) = prev {
-            let step = quad_area(&self.map_quad(p));
+            let step = area(&map_with(p, &self.region));
             if step.abs() > 1e-9 {
-                let r = area / step;
+                let r = a / step;
                 if r > self.opts.max_area_step || r < 1.0 / self.opts.max_area_step {
                     return false;
                 }
             }
         }
         true
+    }
+
+    fn target_quad(&self) -> [[f64; 2]; 4] {
+        self.target
     }
 
     /// Align the reference's features with `cur`, starting from `pred`, and fit the surface pose.
@@ -661,6 +677,9 @@ struct Chain {
     h2: Option<Homography>,
     thumb: Option<Vec<f32>>,
     lost: bool,
+    /// The last frame-to-frame motion of a measured run, and frames lost since.
+    vel: Option<Homography>,
+    since: usize,
 }
 
 /// What the solver was asked to do for each frame.
@@ -681,7 +700,11 @@ struct Run<'a> {
 impl Run<'_> {
     fn frame(&mut self, t: usize) -> Option<Prep> {
         let (img, off) = (self.fetch)(t)?;
-        Some(prep(&img, off, self.cx.space.factor as usize))
+        // shortcut: one frame size and layer offset for the whole shot; a frame that differs
+        // counts as missing. Upgrade when the engine hands out per-frame extents.
+        let sp = self.cx.space;
+        let size_ok = (img.width as f64 / sp.factor).ceil() == self.cx.size[0].ceil() && (img.height as f64 / sp.factor).ceil() == self.cx.size[1].ceil();
+        (off == sp.offset && size_ok).then(|| prep(&img, off, sp.factor as usize))
     }
 
     fn levels_for(&self, ch: &Chain) -> usize {
@@ -723,6 +746,25 @@ impl Run<'_> {
                 preds.push(*g);
             }
             if ch.lost || cut {
+                // A fast turn goes on turning while the surface is out of sight: try the last
+                // motion carried forward (full and half speed), then a ring of shifts.
+                if !cut && let Some(v) = &ch.vel {
+                    for sp in [0.5, 1.0] {
+                        let d = if sp == 1.0 { *v } else { v.lerp(&Homography::IDENTITY, 1.0 - sp) };
+                        let mut p = *g;
+                        for _ in 0..(ch.since + 1).min(24) {
+                            p = d.then_after(&p);
+                        }
+                        preds.insert(0, p);
+                    }
+                }
+                let reach = self.cx.size[0].max(self.cx.size[1]);
+                for r in [0.06, 0.16] {
+                    for k in 0..8 {
+                        let a = k as f64 * std::f64::consts::FRAC_PI_4;
+                        preds.push(Homography::translation([r * reach * a.cos(), r * reach * a.sin()]).then_after(g));
+                    }
+                }
                 let c = g.apply(self.cx.quad.iter().fold([0.0, 0.0], |a, p| [a[0] + p[0] / 4.0, a[1] + p[1] / 4.0]));
                 for k in [0.85, 1.18] {
                     preds.push(Homography::scale_about(k, c).then_after(g));
@@ -784,11 +826,17 @@ impl Run<'_> {
                     ch.h2 = ch.h1;
                     ch.h1 = Some(s.h);
                     ch.good = Some(s.h);
+                    if let (Some(a), Some(b)) = (&ch.h1, &ch.h2)
+                        && let Some(bi) = b.inverse()
+                    {
+                        ch.vel = Some(a.then_after(&bi));
+                    }
+                    ch.since = 0;
                     ch.lost = false;
                     // A confident new viewpoint becomes a trusted reference.
                     let far = self.refs.iter().map(|r| self.cx.pose_dist(&r.h, &s.h)).fold(f64::MAX, f64::min);
-                    let diag = dist([0.0, 0.0], self.cx.size) * 0.1;
-                    if s.conf >= 0.75 && s.inliers >= 40 && far > diag && self.refs.len() < self.cx.opts.max_refs {
+                    let diag = dist([0.0, 0.0], self.cx.size) * 0.04;
+                    if s.conf >= 0.6 && s.inliers >= 25 && far > diag && self.refs.len() < self.cx.opts.max_refs {
                         let (excl, sp) = (self.excl, self.cx.space);
                         let ex = move |q: [f64; 2]| excl(t, sp.layer(q));
                         if let Some(r) = self.cx.make_ref(&cur, &s.h, &ex) {
@@ -798,6 +846,7 @@ impl Run<'_> {
                 }
                 None => {
                     ch.lost = true;
+                    ch.since += 1;
                     ch.h1 = None;
                     ch.h2 = None;
                 }
@@ -831,6 +880,11 @@ pub fn track_surface(
     exclude: &Exclude<'_>,
     progress: &mut Progress<'_>,
 ) -> Option<SurfaceTrack> {
+    let mut opts = opts.clone();
+    opts.cells = opts.cells.map(|c| c.max(1));
+    opts.per_cell = opts.per_cell.max(1);
+    opts.max_refs = opts.max_refs.max(1);
+    let opts = &opts;
     let (first, last, rf) = (setup.first.min(setup.ref_frame), setup.last.max(setup.ref_frame), setup.ref_frame);
     let (img0, off0) = fetch(rf)?;
     let factor = analysis_factor(img0.width, img0.height, opts.analysis_side);
@@ -851,14 +905,23 @@ pub fn track_surface(
     let mut run = Run { cx, refs: vec![r0], out: (0..n).map(|_| None).collect(), first, fetch, excl: exclude, cuts: vec![] };
     let ref_sol = Solved { h: Homography::IDENTITY, features: run.refs[0].feats.len(), inliers: run.refs[0].feats.len(), cells: 12, rms: 0.0, conf: 1.0 };
     run.out[rf - first] = Some((FrameStatus::Reference, ref_sol));
-    let seed = || Chain { good: Some(Homography::IDENTITY), h1: Some(Homography::IDENTITY), h2: None, thumb: Some(base.thumb.clone()), lost: false };
+    let seed = || Chain {
+        good: Some(Homography::IDENTITY),
+        h1: Some(Homography::IDENTITY),
+        h2: None,
+        thumb: Some(base.thumb.clone()),
+        lost: false,
+        ..Default::default()
+    };
     let mut done = 0;
     let fwd: Vec<usize> = (rf + 1..=last).collect();
     let bwd: Vec<usize> = (first..rf).rev().collect();
     if !run.pass(&fwd, seed(), progress, &mut done, n) || !run.pass(&bwd, seed(), progress, &mut done, n) {
         return None;
     }
-    run.fill_gaps(first, progress);
+    if !run.fill_gaps(first, progress) {
+        return None;
+    }
     Some(run.finish(setup, factor))
 }
 
@@ -870,7 +933,7 @@ impl Run<'_> {
 
     /// Analyse each blackout backwards from the frame where the surface came back, then bridge
     /// what is left if the gap is short.
-    fn fill_gaps(&mut self, first: usize, progress: &mut Progress<'_>) {
+    fn fill_gaps(&mut self, first: usize, progress: &mut Progress<'_>) -> bool {
         let n = self.out.len();
         let mut i = 0;
         while i < n {
@@ -887,11 +950,14 @@ impl Run<'_> {
             if i < n
                 && let (Some(r), Some(r2)) = (self.measured(i).cloned(), self.measured((i + 1).min(n - 1)).cloned())
             {
-                let ch = Chain { good: Some(r.h), h1: Some(r.h), h2: (i + 1 < n).then_some(r2.h), thumb: None, lost: true };
+                let ch = Chain { good: Some(r.h), h1: Some(r.h), h2: (i + 1 < n).then_some(r2.h), thumb: None, lost: true, ..Default::default() };
                 let order: Vec<usize> = (a..=b).rev().map(|k| k + first).collect();
                 let mut fails = 0;
                 let mut ch = ch;
                 for t in order {
+                    if !progress(n, n) {
+                        return false;
+                    }
                     let Some(cur) = self.frame(t) else { break };
                     let (status, sol) = self.step(t, &cur, &mut ch);
                     match sol {
@@ -899,6 +965,12 @@ impl Run<'_> {
                             ch.h2 = ch.h1;
                             ch.h1 = Some(s.h);
                             ch.good = Some(s.h);
+                            if let (Some(a), Some(b)) = (&ch.h1, &ch.h2)
+                                && let Some(bi) = b.inverse()
+                            {
+                                ch.vel = Some(a.then_after(&bi));
+                            }
+                            ch.since = 0;
                             fails = 0;
                             self.put(t, if status == FrameStatus::Weak { FrameStatus::Weak } else { FrameStatus::Recovered }, Some(s));
                         }
@@ -910,7 +982,6 @@ impl Run<'_> {
                         }
                     }
                 }
-                let _ = progress(n, n);
             }
         }
         // Bridge short gaps between measured frames; mark them as guesses.
@@ -948,6 +1019,7 @@ impl Run<'_> {
                 self.out[k] = keep;
             }
         }
+        true
     }
 
     /// Smooth, then convert to layer pixels.
@@ -1106,9 +1178,10 @@ mod tests {
         sparks: bool,
         black: std::ops::Range<usize>,
         cut_at: Option<usize>,
+        pose: fn(usize) -> Homography,
     }
 
-    fn pose(t: usize) -> Homography {
+    fn gentle(t: usize) -> Homography {
         let a = (t as f64 * 0.6).to_radians();
         let s = 1.0 + 0.004 * t as f64;
         Homography([
@@ -1121,7 +1194,7 @@ mod tests {
     impl Shot {
         fn frame(&self, t: usize) -> Image {
             let mut im = Image::new(W, H);
-            let inv = pose(t).inverse().unwrap_or(Homography::IDENTITY);
+            let inv = (self.pose)(t).inverse().unwrap_or(Homography::IDENTITY);
             let cut = self.cut_at.is_some_and(|c| t >= c);
             for y in 0..H {
                 for x in 0..W {
@@ -1176,44 +1249,104 @@ mod tests {
         track_surface(&setup, &opts, &mut fetch, &|_, _| false, &mut |_, _| true).expect("tracked")
     }
 
-    fn truth(t: usize, c: [f64; 2]) -> [f64; 2] {
-        pose(t).apply(c)
+    /// A hard turn: 1.2 degrees a frame with perspective, the horizon staying out of the picture.
+    fn hard(t: usize) -> Homography {
+        let a = (t as f64 * 1.2).to_radians();
+        Homography([[a.cos(), -a.sin(), 70.0 + 1.5 * t as f64], [a.sin(), a.cos(), 25.0 + 1.2 * t as f64], [0.0004 * t as f64, 0.0003 * t as f64, 1.0]])
     }
 
     /// The pose is defined for the wall's own pixels; the user's region sits at the same pixels
     /// of the reference frame, so the surface coordinates are the reference frame's.
-    fn err(track: &SurfaceTrack, t: usize) -> f64 {
+    fn err(track: &SurfaceTrack, t: usize, pose: fn(usize) -> Homography) -> f64 {
         let f = &track.frames[t];
         let r0 = pose(0).inverse().unwrap_or(Homography::IDENTITY);
         let corners = [[80.0, 60.0], [150.0, 60.0], [150.0, 90.0], [80.0, 90.0]];
-        (0..4).map(|j| dist(f.corners[j], truth(t, r0.apply(corners[j])))).fold(0.0, f64::max)
+        (0..4).map(|j| dist(f.corners[j], pose(t).apply(r0.apply(corners[j])))).fold(0.0, f64::max)
     }
 
     #[test]
     fn follows_a_perspective_pan_through_flicker_and_sparks() {
-        let t = run(&Shot { flicker: true, sparks: true, black: 0..0, cut_at: None }, 30);
+        let t = run(&Shot { flicker: true, sparks: true, black: 0..0, cut_at: None, pose: gentle }, 30);
         for k in 1..30 {
             assert!(t.frames[k].status.measured(), "frame {k}: {:?}", t.frames[k].status);
-            assert!(err(&t, k) < 1.5, "frame {k}: corner error {}", err(&t, k));
+            assert!(err(&t, k, gentle) < 1.5, "frame {k}: corner error {}", err(&t, k, gentle));
         }
     }
 
     #[test]
     fn a_blackout_is_marked_not_tracked_and_the_wall_is_found_again_without_a_jump() {
-        let t = run(&Shot { flicker: false, sparks: false, black: 10..16, cut_at: None }, 28);
+        let t = run(&Shot { flicker: false, sparks: false, black: 10..16, cut_at: None, pose: gentle }, 28);
         for k in 10..16 {
             assert!(!t.frames[k].visible, "frame {k} must not be shown as tracked");
             assert!(!t.frames[k].status.measured() || t.frames[k].confidence < 0.5, "frame {k}: {:?}", t.frames[k].status);
         }
         for k in (1..10).chain(16..28) {
             assert!(t.frames[k].status.measured(), "frame {k}: {:?}", t.frames[k].status);
-            assert!(err(&t, k) < 2.0, "frame {k}: corner error {}", err(&t, k));
+            assert!(err(&t, k, gentle) < 2.0, "frame {k}: corner error {}", err(&t, k, gentle));
         }
     }
 
     #[test]
+    fn a_hard_turn_with_strong_perspective_is_followed() {
+        let t = run(&Shot { flicker: false, sparks: false, black: 0..0, cut_at: None, pose: hard }, 14);
+        for k in 1..14 {
+            assert!(t.frames[k].status.measured(), "frame {k}: {:?}", t.frames[k].status);
+            assert!(err(&t, k, hard) < 2.5, "frame {k}: corner error {}", err(&t, k, hard));
+        }
+    }
+
+    #[test]
+    fn zero_cells_in_the_options_do_not_panic() {
+        let setup = SurfaceSetup {
+            ref_frame: 0,
+            first: 0,
+            last: 3,
+            region: vec![[60.0, 35.0], [250.0, 35.0], [250.0, 135.0], [60.0, 135.0]],
+            corners: [[80.0, 60.0], [150.0, 60.0], [150.0, 90.0], [80.0, 90.0]],
+        };
+        let opts = SurfaceOptions { analysis_side: 320, cells: [0, 0], per_cell: 0, max_refs: 0, ..Default::default() };
+        let shot = Shot { flicker: false, sparks: false, black: 0..0, cut_at: None, pose: gentle };
+        let mut fetch = |t: usize| -> Option<(Arc<Image>, [f64; 2])> { Some((Arc::new(shot.frame(t)), [0.0; 2])) };
+        // One feature per cell is too few for a reference, so no track; the point is not to panic.
+        assert!(track_surface(&setup, &opts, &mut fetch, &|_, _| false, &mut |_, _| true).is_none());
+    }
+
+    #[test]
+    fn the_pose_check_does_not_depend_on_the_sign_of_the_matrix() {
+        let region = vec![[60.0, 35.0], [250.0, 35.0], [250.0, 135.0], [60.0, 135.0]];
+        let bb = bounds(&region);
+        let cx = Ctx {
+            opts: SurfaceOptions::default(),
+            space: Space { factor: 1.0, offset: [0.0; 2] },
+            quad: [[bb[0], bb[1]], [bb[2], bb[1]], [bb[2], bb[3]], [bb[0], bb[3]]],
+            target: [[80.0, 60.0], [150.0, 60.0], [150.0, 90.0], [80.0, 90.0]],
+            region,
+            size: [320.0, 180.0],
+        };
+        let h = gentle(10);
+        let flipped = Homography(h.0.map(|r| r.map(|v| -v)));
+        assert!(cx.quad_ok(&h, None));
+        assert!(cx.quad_ok(&flipped, None), "the same transform written with the opposite sign must pass too");
+    }
+
+    #[test]
+    fn cancelling_stops_the_track() {
+        let setup = SurfaceSetup {
+            ref_frame: 0,
+            first: 0,
+            last: 6,
+            region: vec![[60.0, 35.0], [250.0, 35.0], [250.0, 135.0], [60.0, 135.0]],
+            corners: [[80.0, 60.0], [150.0, 60.0], [150.0, 90.0], [80.0, 90.0]],
+        };
+        let shot = Shot { flicker: false, sparks: false, black: 0..0, cut_at: None, pose: gentle };
+        let mut fetch = |t: usize| -> Option<(Arc<Image>, [f64; 2])> { Some((Arc::new(shot.frame(t)), [0.0; 2])) };
+        let opts = SurfaceOptions { analysis_side: 320, ..Default::default() };
+        assert!(track_surface(&setup, &opts, &mut fetch, &|_, _| false, &mut |done, _| done < 2).is_none());
+    }
+
+    #[test]
     fn a_cut_ends_the_surface_and_does_not_jump_to_another_wall() {
-        let t = run(&Shot { flicker: false, sparks: false, black: 0..0, cut_at: Some(12) }, 20);
+        let t = run(&Shot { flicker: false, sparks: false, black: 0..0, cut_at: Some(12), pose: gentle }, 20);
         assert!(t.cuts.contains(&12), "cuts {:?}", t.cuts);
         for k in 12..20 {
             assert!(!t.frames[k].visible, "frame {k} after the cut must not be tracked");
