@@ -157,6 +157,8 @@ pub struct SurfaceTrack {
     pub analysis_factor: usize,
     pub frames: Vec<FrameSolution>,
     pub cuts: Vec<usize>,
+    /// The features the original reference frame tracks with (layer pixels), for the grid preview.
+    pub ref_features: Vec<[f64; 2]>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -977,7 +979,8 @@ impl Run<'_> {
         let mut cuts = self.cuts;
         cuts.sort_unstable();
         cuts.dedup();
-        SurfaceTrack { ref_frame: setup.ref_frame, analysis_factor: factor, frames, cuts }
+        let ref_features = self.refs.first().map(|r| r.feats.iter().map(|f| sp.layer(f.s)).collect()).unwrap_or_default();
+        SurfaceTrack { ref_frame: setup.ref_frame, analysis_factor: factor, frames, cuts, ref_features }
     }
 
     /// Zero-phase Savitzky–Golay (window 5, quadratic) on the four probe points of each run of
@@ -1014,6 +1017,55 @@ impl Run<'_> {
             }
         }
     }
+}
+
+/// A point used only to *measure* a track: found at full resolution, away from the tracker's own
+/// features, and re-located by local correlation on each frame.
+pub struct CheckPoint {
+    /// Layer pixels on the reference frame.
+    pub pos: [f64; 2],
+    p: [f64; 2],
+    patches: Vec<Option<Patch>>,
+}
+
+/// Up to `want` check points inside `region` (layer pixels) on the reference image, at least
+/// `avoid_px` away from every point of `avoid` (layer pixels), spread over the region.
+pub fn check_points(img: &Image, offset: [f64; 2], region: &[[f64; 2]], avoid: &[[f64; 2]], avoid_px: f64, want: usize) -> Vec<CheckPoint> {
+    let pr = prep(img, offset, 1);
+    let sp = Space { factor: 1.0, offset };
+    let poly: Vec<[f64; 2]> = region.iter().map(|p| sp.plane(*p)).collect();
+    let inside = |p: [f64; 2]| inside_polygon(&poly, p);
+    let opts = CornerOpts { max_features: 600, min_distance: 12.0, quality: 0.01, window: 2, border: R as usize + 6 };
+    let pts: Vec<[f64; 2]> =
+        good_features(&pr.pyr, &opts, Some(&inside)).into_iter().filter(|p| avoid.iter().all(|a| dist(sp.layer(*p), *a) > avoid_px)).collect();
+    let step = (pts.len() / want.max(1)).max(1);
+    pts.into_iter()
+        .step_by(step)
+        .take(want)
+        .filter_map(|p| {
+            let patches: Vec<Option<Patch>> =
+                pr.pyr.levels.iter().enumerate().map(|(l, pl)| make_patch(pl, [p[0] / (1u32 << l) as f64, p[1] / (1u32 << l) as f64])).collect();
+            patches.first()?.as_ref()?;
+            Some(CheckPoint { pos: sp.layer(p), p, patches })
+        })
+        .collect()
+}
+
+/// How far (layer pixels) each check point is from where `h` (reference layer → this frame's
+/// layer pixels) puts it, found by local correlation. `None` when the point can't be matched
+/// (hidden, or correlation below 0.8), so a hidden frame is never scored as exact.
+pub fn check_slips(cps: &[CheckPoint], cur: &Image, offset: [f64; 2], h: &Homography) -> Vec<Option<f64>> {
+    let pr = prep(cur, offset, 1);
+    let sp = Space { factor: 1.0, offset };
+    let t = |s: f64| Homography::translation([s * offset[0], s * offset[1]]);
+    let hp = t(1.0).then_after(&h.then_after(&t(-1.0)));
+    let _ = sp;
+    cps.par_iter()
+        .map(|c| {
+            let (q, z) = track_one(&c.patches, &pr.pyr, c.p, &hp, 3)?;
+            (z >= 0.8).then(|| dist(q, hp.apply(c.p)))
+        })
+        .collect()
 }
 
 #[cfg(test)]
