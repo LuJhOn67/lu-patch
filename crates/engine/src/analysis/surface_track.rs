@@ -155,6 +155,26 @@ fn clear_range(p: &mut Project, cid: ItemId, info: &SurfaceInfo, effect: Uid, tr
     Ok(())
 }
 
+/// The outline of mask `mask` of `layer` at comp time `t`, curves flattened (layer pixels).
+pub(crate) fn mask_region(p: &Project, cid: ItemId, layer: LayerId, mask: Option<Uid>, t: Tick) -> Option<Vec<[f64; 2]>> {
+    let comp = p.comp(cid)?;
+    let layer = comp.layer(layer)?;
+    let g = layer.masks()?.groups().find(|g| Some(g.uid) == mask)?;
+    let Value::Path(path) = EvalCtx::new(p, cid, comp, t).group_value(layer, g, "path")? else { return None };
+    Some(crate::mask_track::flatten(&path, 8))
+}
+
+/// Where `target` sits at comp time `t`, as a quad (UL, UR, LR, LL) in the pixels of `source`.
+pub(crate) fn target_quad(p: &Project, cid: ItemId, source: LayerId, target: LayerId, t: Tick) -> Option<Vec<[f64; 2]>> {
+    let comp = p.comp(cid)?;
+    let (source, target) = (comp.layer(source)?, comp.layer(target)?);
+    let ctx = EvalCtx::new(p, cid, comp, t);
+    let into_source = ctx.layer_to_comp(source).0.inverse()?;
+    let into_comp = ctx.effect_to_comp(target);
+    let [w, h] = effectcraft_render::effect_bounds(p, comp, target).0;
+    Some([[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]].map(|q| apply_m(&into_source, apply_m(&into_comp, q))).to_vec())
+}
+
 /// Key a Corner Pin (and with `hide_lost` the Opacity) of `target` from a finished track.
 /// Corners are source-layer pixels; the Corner Pin works in the target's effect space.
 pub(crate) fn write_track(p: &mut Project, cid: ItemId, source: LayerId, info: &SurfaceInfo, track: &SurfaceTrack) -> Result<(usize, Uid), String> {

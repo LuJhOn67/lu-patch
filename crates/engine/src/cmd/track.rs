@@ -74,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Planar Surface",
             [],
             None,
-            "{layer?, target: layer, region: [[x,y]..] (tracking polygon, layer px, on the reference frame), corners?: [[x,y]x4] (target corners UL,UR,LR,LL on the same surface; default the polygon's box), ref? (s, default the CTI), start? (s), end? (s), exclude?: [[x,y,w,h]..] (layer px the tracker ignores), pins?: [{time (s), corners: [[x,y]x4]}] (frames you corrected by hand: exact, and trusted references), update?: re-solve only start..end into the Corner Pin of the last run (keys outside stay), hideLost? (default on unless the target animates Opacity): key the target's Opacity to 0 where the wall is not trustworthy, options?: {cells, perCell, inlierPx, ...}, wait?: block until done}",
+            "{layer?, target: layer, region?: [[x,y]..] (tracking polygon, layer px, on the reference frame), mask? (a mask of the tracked layer to use as that polygon), corners?: [[x,y]x4] (target corners UL,UR,LR,LL on the same surface) | \"target\" (where the target sits now); default the polygon's box, ref? (s, default the CTI), start? (s), end? (s), exclude?: [[x,y,w,h]..] (layer px the tracker ignores), pins?: [{time (s), corners: [[x,y]x4]}] (frames you corrected by hand: exact, and trusted references), update?: re-solve only start..end into the Corner Pin of the last run (keys outside stay), hideLost? (default on unless the target animates Opacity): key the target's Opacity to 0 where the wall is not trustworthy, options?: {cells, perCell, inlierPx, ...}, wait?: block until done}",
             can_track,
             surface
         ),
@@ -631,8 +631,22 @@ fn surface(s: &mut Session, p: &V) -> Result<V> {
     if target == lid {
         return Err(bad(C, "`target` must be another layer than the one tracked"));
     }
-    let region = points_p(p, "region").filter(|r| r.len() >= 3).ok_or_else(|| bad(C, "`region`: at least 3 points [[x,y],..] in layer pixels"))?;
+    let fd = comp.frame_duration();
+    let snap = |k: &str| f_p(p, k).map(|v| comp.frame_rate.snap_nearest(Tick::from_seconds_f64(v)));
+    let now = comp.frame_rate.snap_nearest(if s.state.active_comp == Some(cid) { s.time() } else { Tick::ZERO });
+    let reference = snap("ref").unwrap_or(now);
+    // A mask drawn on the tracked layer can stand for the tracking polygon.
+    let region = match p.get("mask") {
+        Some(_) => crate::surface_track::mask_region(&s.project, cid, lid, super::mask_interp::mask_uid(s, layer, p), reference)
+            .ok_or_else(|| bad(C, "`mask`: no such mask on the tracked layer"))?,
+        None => points_p(p, "region").unwrap_or_default(),
+    };
+    if region.len() < 3 {
+        return Err(bad(C, "`region` (or `mask`): at least 3 points [[x,y],..] in layer pixels"));
+    }
     let corners = match p.get("corners") {
+        Some(v) if v.as_str() == Some("target") => crate::surface_track::target_quad(&s.project, cid, lid, target, reference)
+            .ok_or_else(|| bad(C, "`corners`: the layer's transform is not invertible"))?,
         Some(_) => points_p(p, "corners").filter(|c| c.len() == 4).ok_or_else(|| bad(C, "`corners`: 4 points [[x,y],..] (UL, UR, LR, LL)"))?,
         None => {
             let (lo, hi) =
@@ -655,10 +669,6 @@ fn surface(s: &mut Session, p: &V) -> Result<V> {
         Some(o) => serde_json::from_value(o.clone()).map_err(|e| bad(C, format!("options: {e}")))?,
         None => Default::default(),
     };
-    let fd = comp.frame_duration();
-    let snap = |k: &str| f_p(p, k).map(|v| comp.frame_rate.snap_nearest(Tick::from_seconds_f64(v)));
-    let now = comp.frame_rate.snap_nearest(if s.state.active_comp == Some(cid) { s.time() } else { Tick::ZERO });
-    let reference = snap("ref").unwrap_or(now);
     let times = analysis_times(comp, layer, Direction::Forward, layer.in_point.max(Tick::ZERO), snap("start"), snap("end"));
     let ref_frame = times
         .iter()

@@ -464,6 +464,25 @@ fn surface_track_pins_corners_apart_from_the_polygon_exports_and_undoes() {
 }
 
 #[test]
+fn surface_track_takes_a_mask_as_the_polygon_and_pins_the_target_where_it_sits() {
+    let (mut s, clip, solid) = setup(drifting_wall_frame);
+    let region = [[60.0, 40.0], [260.0, 40.0], [260.0, 200.0], [60.0, 200.0]];
+    let mask = s.execute("mask.new", json!({"layer": clip.0, "vertices": region, "closed": true})).unwrap()["mask"].clone();
+    let r = s
+        .execute("track.surface", json!({"layer": clip.0, "target": solid.0, "mask": mask, "corners": "target", "end": 12.0 / FPS as f64, "wait": true}))
+        .unwrap();
+    assert_eq!(r["frames"], 13, "{r}");
+    let fx = s.active_comp().unwrap().layer(solid).unwrap().effects().unwrap().groups().next().unwrap().clone();
+    // The 100 x 100 solid sits at (110, 70): on the reference frame it must not move, later it follows the wall.
+    let ul = fx.get("ul").unwrap();
+    for f in [0, 12] {
+        let want = drifting_wall(f).apply([110.0, 70.0]);
+        let got = ul.value_at(frame_time(f)).as_vec2();
+        assert!(dist([got[0] + 110.0, got[1] + 70.0], want) < 1.0, "frame {f}: {got:?} vs {want:?}");
+    }
+}
+
+#[test]
 fn surface_track_refuses_a_bad_request_and_a_featureless_polygon() {
     let (mut s, clip, solid) = setup(|_| Image::new(W, H));
     let ok = json!({"layer": clip.0, "target": solid.0, "region": [[60, 40], [260, 40], [260, 200]], "end": 4.0 / FPS as f64, "wait": true});
