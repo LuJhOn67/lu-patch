@@ -179,6 +179,8 @@ pub struct Session {
     pub surface_last: Option<surface_track::SurfaceReport>,
     /// Why the last Planar Surface track wrote nothing (`None` after a success).
     pub surface_error: Option<String>,
+    /// The Corner Pin the last successful surface track wrote (what `track.surface` `update` replaces).
+    pub surface_effect: Option<surface_track::SurfaceEffect>,
     /// The running (or finished, not yet polled) Warp Stabilizer analysis.
     pub warp_job: Option<warp::WarpJob>,
     /// Warp Stabilizers waiting for (re-)analysis: (comp, layer, effect uid).
@@ -490,6 +492,7 @@ impl Default for Session {
             surface_job: None,
             surface_last: None,
             surface_error: None,
+            surface_effect: None,
             warp_job: None,
             warp_pending: vec![],
             camera_job: None,

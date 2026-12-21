@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use effectcraft_keyframe::{Keyframe, Value};
-use effectcraft_project::{ItemId, LayerId, Project};
+use effectcraft_project::{ItemId, LayerId, Project, PropGroup, Uid};
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, Renderer};
 use effectcraft_time::Tick;
 use effectcraft_track::surface::{FrameStatus, SurfaceOptions, SurfaceSetup, SurfaceTrack, track_surface};
@@ -33,6 +33,20 @@ pub struct SurfaceInfo {
     pub times: Vec<Tick>,
     /// Also key the target's Opacity to 0 on frames where the wall is not trustworthy.
     pub hide_lost: bool,
+    /// Update: the Corner Pin of an earlier run, whose keys inside the analysed range are replaced
+    /// (the rest of the shot stays as it was). `None` adds a new Corner Pin.
+    pub update: Option<Uid>,
+}
+
+/// The Corner Pin the last successful run wrote, so a later run can re-solve a part of the shot
+/// into it.
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceEffect {
+    pub comp: ItemId,
+    pub target: LayerId,
+    pub effect: Uid,
+    /// That run also keyed the target's Opacity to hide the letters.
+    pub hid: bool,
 }
 
 /// The whole result, or nothing (cancelled, or no detail inside the polygon).
@@ -119,9 +133,34 @@ async fn run_work(w: SurfaceWork, shared: &Shared<TrackProgress, SurfaceOut>) {
     s.finished = true;
 }
 
+/// Update: drop the keys an earlier run wrote inside the range this track covers, so the new ones
+/// replace them. The Opacity keys go too when this run hides letters (it wrote them last time).
+fn clear_range(p: &mut Project, cid: ItemId, info: &SurfaceInfo, effect: Uid, track: &SurfaceTrack) -> Result<(), String> {
+    let ends = (track.frames.first().and_then(|f| info.times.get(f.frame)), track.frames.last().and_then(|f| info.times.get(f.frame)));
+    let (Some(&c0), Some(&c1)) = ends else { return Err("nothing was analysed".into()) };
+    let layer = p.comp_mut(cid).and_then(|c| c.layer_mut(info.target)).ok_or("the target layer is gone")?;
+    let (t0, t1) = (layer.layer_time(c0), layer.layer_time(c1));
+    let outside = |k: &Keyframe| k.time < t0 || k.time > t1;
+    let g = layer.props.find_group_mut(effect).ok_or("the Corner Pin of the last run is gone (run again without `update`)")?;
+    for m in ["ul", "ur", "ll", "lr"] {
+        if let Some(pr) = g.get_mut(m) {
+            pr.keys.retain(outside);
+        }
+    }
+    if info.hide_lost
+        && let Some(pr) = layer.transform_mut().and_then(|t| t.get_mut("opacity"))
+    {
+        pr.keys.retain(outside);
+    }
+    Ok(())
+}
+
 /// Key a Corner Pin (and with `hide_lost` the Opacity) of `target` from a finished track.
 /// Corners are source-layer pixels; the Corner Pin works in the target's effect space.
-pub(crate) fn write_track(p: &mut Project, cid: ItemId, source: LayerId, info: &SurfaceInfo, track: &SurfaceTrack) -> Result<usize, String> {
+pub(crate) fn write_track(p: &mut Project, cid: ItemId, source: LayerId, info: &SurfaceInfo, track: &SurfaceTrack) -> Result<(usize, Uid), String> {
+    if let Some(effect) = info.update {
+        clear_range(p, cid, info, effect, track)?;
+    }
     let comp = p.comp(cid).ok_or("no composition")?.clone();
     let src = comp.layer(source).ok_or("the tracked layer is gone")?.clone();
     let target = comp.layer(info.target).ok_or("the target layer is gone")?.clone();
@@ -156,15 +195,28 @@ pub(crate) fn write_track(p: &mut Project, cid: ItemId, source: LayerId, info: &
     let mut next = p.next_id;
     let layer = p.comp_mut(cid).and_then(|c| c.layer_mut(info.target)).ok_or("no target layer")?;
     let fx = layer.props.sub_mut("effects").ok_or("the target layer can't have effects")?;
-    let same = fx.groups().filter(|g| g.match_id == spec.id).count();
-    let name = if same == 0 { spec.name.to_string() } else { format!("{} {}", spec.name, same + 1) };
-    let mut g = effectcraft_effects::instantiate(spec, &mut effectcraft_project::build::Ids(&mut next), &name, size);
-    for (t, c) in &corner_keys {
-        for (m, v) in ["ul", "ur", "ll", "lr"].iter().zip(c) {
-            key(&mut g, m, *t, Value::Vec2(*v));
+    let put = |g: &mut PropGroup| {
+        for (t, c) in &corner_keys {
+            for (m, v) in ["ul", "ur", "ll", "lr"].iter().zip(c) {
+                key(g, m, *t, Value::Vec2(*v));
+            }
         }
-    }
-    fx.children.push(g.into());
+    };
+    let effect = match info.update {
+        Some(u) => {
+            put(fx.find_group_mut(u).ok_or("the Corner Pin of the last run is gone (run again without `update`)")?);
+            u
+        }
+        None => {
+            let same = fx.groups().filter(|g| g.match_id == spec.id).count();
+            let name = if same == 0 { spec.name.to_string() } else { format!("{} {}", spec.name, same + 1) };
+            let mut g = effectcraft_effects::instantiate(spec, &mut effectcraft_project::build::Ids(&mut next), &name, size);
+            put(&mut g);
+            let u = g.uid;
+            fx.children.push(g.into());
+            u
+        }
+    };
     // Only the edges of each hidden stretch are keyed (and the ends): a key on every frame would
     // bury the layer's own Opacity animation under copies of itself.
     let n = visibility.len();
@@ -178,7 +230,7 @@ pub(crate) fn write_track(p: &mut Project, cid: ItemId, source: LayerId, info: &
         }
     }
     p.next_id = next;
-    Ok(corner_keys.len())
+    Ok((corner_keys.len(), effect))
 }
 
 impl Session {
@@ -235,7 +287,7 @@ impl Session {
         self.surface_error = st.error.clone();
         if let Some(track) = track.filter(|_| !st.cancelled) {
             match write_track(Arc::make_mut(&mut self.project), job.comp, job.layer, &job.info, &track) {
-                Ok(keyed) => {
+                Ok((keyed, effect)) => {
                     let lost = track.frames.iter().filter(|f| !f.visible).count();
                     msg = format!("Tracked the surface over {} frame(s) in {:.1} s: {keyed} keyed, {lost} not trustworthy", track.frames.len(), st.elapsed);
                     if !track.skipped_pins.is_empty() {
@@ -248,6 +300,7 @@ impl Session {
                         times: job.info.times.iter().map(|t| t.seconds()).collect(),
                         track,
                     });
+                    self.surface_effect = Some(SurfaceEffect { comp: job.comp, target: job.info.target, effect, hid: job.info.hide_lost });
                     self.bump();
                 }
                 Err(e) => {

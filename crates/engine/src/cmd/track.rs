@@ -74,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Planar Surface",
             [],
             None,
-            "{layer?, target: layer, region: [[x,y]..] (tracking polygon, layer px, on the reference frame), corners?: [[x,y]x4] (target corners UL,UR,LR,LL on the same surface; default the polygon's box), ref? (s, default the CTI), start? (s), end? (s), exclude?: [[x,y,w,h]..] (layer px the tracker ignores), pins?: [{time (s), corners: [[x,y]x4]}] (frames you corrected by hand: exact, and trusted references), hideLost? (default on unless the target animates Opacity): key the target's Opacity to 0 where the wall is not trustworthy, options?: {cells, perCell, inlierPx, ...}, wait?: block until done}",
+            "{layer?, target: layer, region: [[x,y]..] (tracking polygon, layer px, on the reference frame), corners?: [[x,y]x4] (target corners UL,UR,LR,LL on the same surface; default the polygon's box), ref? (s, default the CTI), start? (s), end? (s), exclude?: [[x,y,w,h]..] (layer px the tracker ignores), pins?: [{time (s), corners: [[x,y]x4]}] (frames you corrected by hand: exact, and trusted references), update?: re-solve only start..end into the Corner Pin of the last run (keys outside stay), hideLost? (default on unless the target animates Opacity): key the target's Opacity to 0 where the wall is not trustworthy, options?: {cells, perCell, inlierPx, ...}, wait?: block until done}",
             can_track,
             surface
         ),
@@ -698,7 +698,17 @@ fn surface(s: &mut Session, p: &V) -> Result<V> {
     // Hiding the letters where the wall is not trusted is the default, unless the target already
     // animates its Opacity (then it stays the user's to decide).
     let animated = comp.layer(target).and_then(|l| l.transform()).and_then(|t| t.get("opacity")).is_some_and(|pr| !pr.keys.is_empty());
-    let info = crate::surface_track::SurfaceInfo { target, times: times.clone(), hide_lost: b_p(p, "hideLost").unwrap_or(!animated) };
+    // `update` re-solves a part of the shot into the Corner Pin the last run wrote; the rest stays.
+    let update = if b_p(p, "update").unwrap_or(false) {
+        match s.surface_effect.filter(|e| e.comp == cid && e.target == target) {
+            Some(e) => Some(e),
+            None => return Err(bad(C, "`update`: nothing to update on this target (run track.surface without `update` first)")),
+        }
+    } else {
+        None
+    };
+    let hide_lost = b_p(p, "hideLost").unwrap_or(update.map_or(!animated, |e| e.hid));
+    let info = crate::surface_track::SurfaceInfo { target, times: times.clone(), hide_lost, update: update.map(|e| e.effect) };
     let wait = b_p(p, "wait").unwrap_or(false);
     s.start_surface_track(work, info, wait).map_err(EngineError::Other)?;
     let mut out = json!({"frames": times.len(), "start": times[0].seconds(), "end": times.last().map(|t| t.seconds()), "reference": times[ref_frame].seconds(), "running": s.is_surface_tracking(), "progress": s.surface_progress()});

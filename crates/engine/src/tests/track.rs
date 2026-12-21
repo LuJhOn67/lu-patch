@@ -503,3 +503,44 @@ fn surface_track_hides_the_letters_while_the_wall_is_out_of_sight_and_reports_a_
     assert!(opacity.value_at(frame_time(2)).as_f64() > 99.0, "the letters are hidden where the wall is followed");
     assert!(opacity.keys.len() < 10, "a key on every frame: {}", opacity.keys.len());
 }
+
+#[test]
+fn surface_update_replaces_only_the_re_solved_part_of_the_same_corner_pin() {
+    let (mut s, clip, solid) = setup(drifting_wall_frame);
+    let region = [[60.0, 40.0], [260.0, 40.0], [260.0, 200.0], [60.0, 200.0]];
+    let corners = [[110.0, 90.0], [210.0, 90.0], [210.0, 150.0], [110.0, 150.0]];
+    let step = |f: u32| f as f64 / FPS as f64;
+    // Nothing to update before a first run.
+    let first = json!({"layer": clip.0, "target": solid.0, "region": region, "corners": corners, "end": step(12), "wait": true});
+    let mut upd = first.clone();
+    upd["update"] = json!(true);
+    assert!(s.execute("track.surface", upd.clone()).is_err());
+    s.execute("track.surface", first).unwrap();
+    let corner_pin = |s: &Session| {
+        s.active_comp().unwrap().layer(solid).unwrap().effects().unwrap().groups().filter(|g| g.match_id == "ec.distort.cornerpin").cloned().collect::<Vec<_>>()
+    };
+    let before = corner_pin(&s);
+    assert_eq!(before.len(), 1);
+    let ul_before = before[0].get("ul").unwrap().clone();
+    // Re-solve frames 6..=12 only, drawn on frame 6 (the wall as it is there).
+    let h6 = drifting_wall(6);
+    let on6 = |pts: [[f64; 2]; 4]| pts.map(|q| h6.apply(q));
+    let region6: Vec<[f64; 2]> = region.iter().map(|q| h6.apply(*q)).collect();
+    let r = s
+        .execute("track.surface", json!({"layer": clip.0, "target": solid.0, "region": region6, "corners": on6(corners), "ref": step(6), "start": step(6), "end": step(12), "update": true, "wait": true}))
+        .unwrap();
+    assert_eq!(r["frames"], 7);
+    let after = corner_pin(&s);
+    assert_eq!(after.len(), 1, "update added another Corner Pin");
+    assert_eq!(after[0].uid, before[0].uid);
+    let ul = after[0].get("ul").unwrap();
+    assert_eq!(ul.keys.len(), 13, "keys were lost or doubled");
+    for f in 0..6 {
+        assert_eq!(ul.value_at(frame_time(f)).as_vec2(), ul_before.value_at(frame_time(f)).as_vec2(), "frame {f} outside the range changed");
+    }
+    for f in [6, 9, 12] {
+        let want = drifting_wall(f).apply(corners[0]);
+        let got = ul.value_at(frame_time(f)).as_vec2();
+        assert!(dist([got[0] + 110.0, got[1] + 70.0], want) < 1.0, "frame {f}: {got:?} vs {want:?}");
+    }
+}
