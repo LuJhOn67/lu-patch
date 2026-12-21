@@ -20,6 +20,8 @@ effectcraft-automation = { workspace = true }
 craft-control = { workspace = true, features = ["agents"] }
 effectcraft-ui-egui = { workspace = true }
 effectcraft-render = { workspace = true }
+# The render log's decode line (`gop_stats`).
+effectcraft-media = { workspace = true }
 effectcraft-gpu = { workspace = true }
 effectcraft-time = { workspace = true }
 effectcraft-track = { workspace = true }
