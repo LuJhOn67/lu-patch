@@ -793,18 +793,25 @@ impl Run<'_> {
                 }
             }
         }
-        let levels = self.levels_for(ch);
+        // The first frame after a seed has no speed to go by, and a reference taken in the middle
+        // of a fast turn is followed by a big step: try the usual search, then once a wider one.
+        let mut level_set = vec![self.levels_for(ch)];
+        if ch.h2.is_none() && !ch.lost {
+            level_set.push(5);
+        }
         let prev = if ch.lost { None } else { ch.h1 };
         let mut best: Option<(Solved, usize)> = None;
-        'p: for pred in &preds {
-            for ri in self.ref_order(pred) {
-                if let Some(s) = self.cx.solve(cur, pred, &self.refs[ri], levels, prev.as_ref(), &ex)
-                    && best.as_ref().is_none_or(|(b, _)| s.conf > b.conf)
-                {
-                    let done = s.conf >= self.cx.opts.weak_conf;
-                    best = Some((s, ri));
-                    if done {
-                        break 'p;
+        'p: for &levels in &level_set {
+            for pred in &preds {
+                for ri in self.ref_order(pred) {
+                    if let Some(s) = self.cx.solve(cur, pred, &self.refs[ri], levels, prev.as_ref(), &ex)
+                        && best.as_ref().is_none_or(|(b, _)| s.conf > b.conf)
+                    {
+                        let done = s.conf >= self.cx.opts.weak_conf;
+                        best = Some((s, ri));
+                        if done {
+                            break 'p;
+                        }
                     }
                 }
             }
