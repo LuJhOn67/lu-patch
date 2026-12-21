@@ -715,6 +715,11 @@ fn surface(s: &mut Session, p: &V) -> Result<V> {
             None => return Err(bad(C, "`update`: nothing to update on this target (run track.surface without `update` first)")),
         }
     } else {
+        // A second Corner Pin on top of the first would move the letters twice.
+        let pinned = comp.layer(target).and_then(|l| l.effects()).is_some_and(|fx| fx.groups().any(|g| g.name == crate::surface_track::SURFACE_PIN));
+        if pinned {
+            return Err(bad(C, "`target` already has a Surface Corner Pin: pass `update: true`, or delete that effect (and its Opacity keys) first"));
+        }
         None
     };
     let hide_lost = b_p(p, "hideLost").unwrap_or(update.map_or(!animated, |e| e.hid));

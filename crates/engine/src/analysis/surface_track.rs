@@ -38,6 +38,9 @@ pub struct SurfaceInfo {
     pub update: Option<Uid>,
 }
 
+/// Name of the Corner Pin a surface track adds. A second run finds it and refuses to stack another.
+pub const SURFACE_PIN: &str = "Surface Corner Pin";
+
 /// The Corner Pin the last successful run wrote, so a later run can re-solve a part of the shot
 /// into it.
 #[derive(Clone, Copy, Debug)]
@@ -228,9 +231,7 @@ pub(crate) fn write_track(p: &mut Project, cid: ItemId, source: LayerId, info: &
             u
         }
         None => {
-            let same = fx.groups().filter(|g| g.match_id == spec.id).count();
-            let name = if same == 0 { spec.name.to_string() } else { format!("{} {}", spec.name, same + 1) };
-            let mut g = effectcraft_effects::instantiate(spec, &mut effectcraft_project::build::Ids(&mut next), &name, size);
+            let mut g = effectcraft_effects::instantiate(spec, &mut effectcraft_project::build::Ids(&mut next), SURFACE_PIN, size);
             put(&mut g);
             let u = g.uid;
             fx.children.push(g.into());

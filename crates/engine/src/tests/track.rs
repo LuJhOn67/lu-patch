@@ -480,6 +480,12 @@ fn surface_track_takes_a_mask_as_the_polygon_and_pins_the_target_where_it_sits()
         let got = ul.value_at(frame_time(f)).as_vec2();
         assert!(dist([got[0] + 110.0, got[1] + 70.0], want) < 1.0, "frame {f}: {got:?} vs {want:?}");
     }
+    // A second run must not stack a second Corner Pin; with `update` it solves into the same one.
+    let mut again = json!({"layer": clip.0, "target": solid.0, "mask": mask, "corners": "target", "end": 12.0 / FPS as f64, "wait": true});
+    assert!(s.execute("track.surface", again.clone()).is_err(), "stacked a second Corner Pin");
+    again["update"] = json!(true);
+    s.execute("track.surface", again).unwrap();
+    assert_eq!(s.active_comp().unwrap().layer(solid).unwrap().effects().unwrap().groups().count(), 1);
 }
 
 #[test]

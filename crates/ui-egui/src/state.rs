@@ -879,6 +879,9 @@ pub struct UiState {
     /// Tracker panel ▸ Motion Source chosen without a tracker yet (layer id).
     #[serde(default)]
     pub tracker_source: Option<u64>,
+    /// Tracker panel ▸ Surface Pin: the layer to pin to the tracked surface (layer id).
+    #[serde(default)]
+    pub tracker_surface_target: Option<u64>,
     /// Layer shown in the Layer panel (None = the first selected layer).
     #[serde(default)]
     pub layer_panel: Option<u64>,
@@ -961,6 +964,7 @@ impl Default for UiState {
             cache_when_idle: true,
             only_cache_active_comp: true,
             tracker_source: None,
+            tracker_surface_target: None,
             layer_panel: None,
             layer_view: None,
             layer_zoom: None,

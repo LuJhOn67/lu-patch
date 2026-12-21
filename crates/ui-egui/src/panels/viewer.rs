@@ -870,6 +870,16 @@ fn phase_scene(app: &mut EffectcraftApp, ectx: &EvalCtx, v: &mut Vw<'_>) {
         track_hits = super::tracker::draw_overlay(app, &painter, &map, &m, layer, tu, time);
     }
 
+    // The tracked surface's grid (Tracker panel ▸ Surface Pin), on the layer it was tracked on.
+    if app.layer_controls_visible()
+        && let Some(id) = super::surface_tracker::grid_layer(app, comp, &selected)
+        && let Some(layer) = comp.layer(id)
+        && layer.is_active_at(time)
+    {
+        let (m, _) = l2c(ectx, layer);
+        super::surface_tracker::draw_grid(app, &painter, &map, &m, comp, id, time);
+    }
+
     // Warp Stabilizer banner over the layer being analysed ("Analyzing in background (step 1
     // of 2)…" / "Stabilizing…").
     if let Some((wc, wl, _)) = app.session.warp_target()

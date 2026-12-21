@@ -141,3 +141,92 @@ fn zoomed_out_track_point_can_be_grabbed() {
         assert_eq!(rect(&h, "viewer.track.1.attach").width(), 12.0, "{mag}×");
     }
 }
+
+fn click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
+    let at = rect(h, id).center();
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+    }
+    h.run_steps(3);
+}
+
+/// With a mask selected the panel pins a chosen layer to the surface under it, and a finished run
+/// shows its frame counts in the panel and a grid in the viewer.
+#[test]
+fn surface_pin_section_runs_the_command_and_shows_the_result() {
+    use effectcraft_engine::surface_track::{SurfaceEffect, SurfaceReport};
+    use effectcraft_engine::track::surface::{FrameSolution, FrameStatus, SurfaceTrack};
+
+    let mut app = app();
+    let s = &mut app.session;
+    let comp = s.state.active_comp.unwrap();
+    let layer = |s: &Session, name: &str| s.active_comp().unwrap().layers.iter().find(|l| l.name == name).unwrap().id;
+    let (plate, target) = (layer(s, "Plate"), layer(s, "Target"));
+    let region = json!([[100, 80], [400, 80], [400, 280], [100, 280]]);
+    s.execute("mask.new", json!({"layer": plate.0, "vertices": region, "closed": true})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| app);
+    h.state_mut().show_panel(PanelKind::Tracker);
+    h.run_steps(3);
+
+    // No target chosen yet: the button does nothing.
+    click(&mut h, "tracker.surface.track");
+    assert!(!h.state().session.is_surface_tracking() && h.state().session.surface_error.is_none());
+
+    // With one, it runs `track.surface`: a flat solid has nothing to follow, so the run says so.
+    h.state_mut().ui.tracker_surface_target = Some(target.0);
+    h.run_steps(2);
+    click(&mut h, "tracker.surface.track");
+    for _ in 0..600 {
+        if h.state().session.surface_error.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.step();
+    }
+    assert!(h.state().session.surface_error.is_some(), "the button did not run the track: {}", h.state().ui.status);
+
+    // A finished run: the Corner Pin on the target and the report behind it.
+    let s = &mut h.state_mut().session;
+    s.surface_error = None;
+    s.execute("effect.apply", json!({"effect": "ec.distort.cornerpin", "layers": [target.0]})).unwrap();
+    let effect = s.active_comp().unwrap().layer(target).unwrap().effects().unwrap().groups().next().unwrap().uid;
+    let frame = |frame, status| FrameSolution {
+        frame,
+        status,
+        confidence: 1.0,
+        visible: status == FrameStatus::Tracked,
+        features: 40,
+        inliers: 40,
+        cells: 12,
+        rms_px: 0.2,
+        corners: [[100.0, 80.0], [400.0, 90.0], [390.0, 280.0], [110.0, 270.0]],
+        homography: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    };
+    let fd = s.active_comp().unwrap().frame_duration().seconds();
+    s.surface_effect = Some(SurfaceEffect { comp, target, effect, hid: false });
+    s.surface_last = Some(SurfaceReport {
+        comp: comp.0,
+        layer: plate.0,
+        target: target.0,
+        times: vec![0.0, fd],
+        track: SurfaceTrack {
+            ref_frame: 0,
+            analysis_factor: 1,
+            frames: vec![frame(0, FrameStatus::Tracked), frame(1, FrameStatus::Lost)],
+            cuts: vec![],
+            ref_features: vec![],
+            skipped_pins: vec![],
+        },
+    });
+    h.run_steps(3);
+    let label = |h: &Harness<'_, EffectcraftApp>, id: &str| h.state().auto.find(id).map(|e| e.label.clone());
+    let summary = label(&h, "tracker.surface.summary").expect("no summary");
+    assert!(summary.contains("Tracked 1") && summary.contains("Lost 1"), "{summary}");
+    h.state_mut().show_panel(PanelKind::Composition);
+    h.run_steps(3);
+    assert_eq!(label(&h, "viewer.surfaceGrid").as_deref(), Some("Surface"));
+}
