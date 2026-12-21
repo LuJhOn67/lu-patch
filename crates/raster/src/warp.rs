@@ -90,6 +90,14 @@ pub fn composite_warp_reference(dst: &mut Image, src: &Image, m: &Mat3, opts: &W
     composite_warp_impl(dst, src, m, opts, false, None, None);
 }
 
+/// Whether the four corners of a `w` × `h` rectangle all lie on one side of the horizon of the
+/// projective map `m` (the homogeneous divisor keeps one sign), so their images bound it.
+fn same_side_of_horizon(m: &Mat3, w: f64, h: f64) -> bool {
+    let k = |x: f64, y: f64| m.0[2][0] * x + m.0[2][1] * y + m.0[2][2];
+    let ks = [k(0.0, 0.0), k(w, 0.0), k(w, h), k(0.0, h)];
+    ks.iter().all(|&v| v > 1e-12) || ks.iter().all(|&v| v < -1e-12)
+}
+
 /// Bilinear blend of four taps (same operation order as [`Image::sample_bilinear`]).
 #[inline(always)]
 fn bilerp(a: Px, b: Px, c: Px, d: Px, tx: f32, ty: f32) -> Px {
@@ -361,7 +369,14 @@ fn composite_warp_impl(
         img = &level_img;
         inv = Mat3::scale(vec2(f, f)) * inv;
     }
-    let bounds = m.map_rect(&Rect::from_size(src.width as f64, src.height as f64)).inflate(1.0).round_out();
+    let src_rect = Rect::from_size(src.width as f64, src.height as f64);
+    // The box of the mapped corners is the image's box only when no corner lies past the horizon
+    // of a projective map; otherwise every destination pixel is a candidate.
+    let bounds = if m.is_affine() || same_side_of_horizon(m, src.width as f64, src.height as f64) {
+        m.map_rect(&src_rect).inflate(1.0).round_out()
+    } else {
+        Rect::from_size(dst.width as f64, dst.height as f64)
+    };
     let full = Rect::from_size(dst.width as f64, dst.height as f64);
     let mut area = bounds.intersect(&full);
     if let Some(c) = opts.clip {

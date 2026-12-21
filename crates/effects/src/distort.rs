@@ -573,6 +573,23 @@ mod tests {
     }
 
     #[test]
+    fn corner_pin_far_upper_left_draws_the_whole_quad() {
+        // A 300x120 layer pinned far up and left of itself: its centre part used to be cut off.
+        let im = crate::util::gen_image(300, 120, |_, _| [1.0, 1.0, 1.0, 1.0]);
+        let set = [
+            ("ul", Value::Vec2([-627.0, -310.0])),
+            ("ur", Value::Vec2([-76.0, -215.0])),
+            ("lr", Value::Vec2([-50.0, -77.0])),
+            ("ll", Value::Vec2([-580.0, -101.0])),
+        ];
+        let o = run("ec.distort.cornerpin", &set, im);
+        for (x, y) in [(-333.0, -176.0), (-150.0, -150.0), (-560.0, -130.0)] {
+            let (px, py) = ((x + o.offset[0]).round() as i64, (y + o.offset[1]).round() as i64);
+            assert!(o.img.get(px, py)[3] > 0.9, "({x},{y}) inside the quad is empty");
+        }
+    }
+
+    #[test]
     fn corner_pin_keeps_the_size_on_an_adjustment_layer() {
         let s = crate::find("ec.distort.cornerpin").unwrap();
         let im = crate::util::gen_image(20, 10, |_, _| [1.0, 0.0, 0.0, 1.0]);
