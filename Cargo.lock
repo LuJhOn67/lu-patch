@@ -2987,6 +2987,7 @@ dependencies = [
  "effectcraft-engine",
  "effectcraft-gpu",
  "effectcraft-host",
+ "effectcraft-media",
  "effectcraft-render",
  "effectcraft-sam2",
  "effectcraft-segment",

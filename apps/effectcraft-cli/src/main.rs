@@ -1162,6 +1162,22 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
                 if let Some(t) = &it.last_timing {
                     note!("timing: {}", diagnostic(t.summary(), progress));
                 }
+                // Process-wide counters: one render per CLI run, so they cover this export.
+                let g = effectcraft_media::gop_stats();
+                note!(
+                    "decode: {}",
+                    diagnostic(
+                        format!(
+                            "{:.2} s inside video decoders, {} samples decoded, {} seeks, frame cache {} hits / {} misses",
+                            g.decode_ns as f64 / 1e9,
+                            g.decoded,
+                            g.seeks,
+                            g.hits,
+                            g.misses
+                        ),
+                        progress
+                    )
+                );
                 results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
             }
             RenderStatus::Failed(e) => failed.push(format!("{name}: {e}")),

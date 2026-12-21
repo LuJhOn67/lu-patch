@@ -185,6 +185,8 @@ impl VideoEncoder for H264 {
 
 pub(crate) use effectcraft_raster::yuv::rgba_to_yuv420;
 
+pub(crate) mod nvenc;
+
 /// Mark a QuickTime sample entry when its rows still represent two fields. An odd top crop or
 /// padding swaps the field at the first stored row because the frames are woven before Crop.
 fn tag_fields(entry: &mut SampleEntry, fields: FieldRender, top: i32) {
@@ -374,12 +376,24 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         c => c,
     };
     let codes = output_codes(&job.project.settings, channels);
-    let mut venc: Box<dyn VideoEncoder> = match fmt {
-        OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output.bitrate_kbps, codes)?),
-        OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes)?),
-        OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
-        OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
-        _ => Box::new(ProRes::new(w, h, job.output.prores_profile, if channels == Channels::Alpha { Channels::Rgb } else { channels }, prores_colr(codes))),
+    nvenc::mark(None);
+    let hw = nvenc::wanted().then(|| nvenc::settings(fmt, job.output, rate)).flatten().and_then(|s| match nvenc::Nvenc::new(w, h, rate, s, codes) {
+        Ok(e) => Some(e),
+        Err(e) => {
+            log::warn!("NVENC unavailable, using the built-in encoder: {e}");
+            None
+        }
+    });
+    let mut venc: Box<dyn VideoEncoder> = if let Some(e) = hw {
+        Box::new(e)
+    } else {
+        match fmt {
+            OutputFormat::H264 => Box::new(H264::new(w, h, rate, job.output.bitrate_kbps, codes)?),
+            OutputFormat::Hevc => Box::new(crate::hevc_av1::Hevc::new(w, h, rate, job.output, codes)?),
+            OutputFormat::Av1 => Box::new(crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?),
+            OutputFormat::Uncompressed => Box::new(crate::uncompressed::Raw::new(w, h, channels == Channels::Rgba)?),
+            _ => Box::new(ProRes::new(w, h, job.output.prores_profile, if channels == Channels::Alpha { Channels::Rgb } else { channels }, prores_colr(codes))),
+        }
     };
     let brand = if matches!(fmt, OutputFormat::ProRes | OutputFormat::Uncompressed) { Brand::Mov } else { Brand::Mp4 };
     let batch = batch_size();

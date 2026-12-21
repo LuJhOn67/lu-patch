@@ -44,6 +44,15 @@ const UPLOAD_ENV: &str = "EFFECTCRAFT_GPU_UPLOAD_MB";
 /// The upload cache budget when the card's memory is not known (the default cap leaves room for it).
 const UPLOAD_DEFAULT: u64 = GIB + GIB / 2;
 
+/// A known card at least this large is used whole: the cap is its memory less [`spare`], and the
+/// upload cache gets nine sixteenths of it (a 16 GB card: 14 GiB cap, 9 GiB cache).
+const BIG_CARD: u64 = 8 * GIB;
+
+/// What a big card keeps free for the driver, the desktop and other apps: 2 GiB, or an eighth of it.
+fn spare(vram: u64) -> u64 {
+    (vram / 8).max(2 * GIB)
+}
+
 pub(crate) struct MemCap {
     cap: u64,
     /// Bytes of uploaded layer textures to keep (see [`upload_budget`]).
@@ -221,9 +230,9 @@ fn explicit_cap(var: Option<&str>) -> Option<u64> {
 
 /// The upload cache budget from the `EFFECTCRAFT_GPU_UPLOAD_MB` value: whole MiB, or (0, unset, or
 /// with a warning not a number) three eighths of the card's memory when known (`vram`: 4 GB gives
-/// the former fixed 1.5 GiB, a 32 GB card 12 GiB) and 1.5 GiB otherwise.
+/// the former fixed 1.5 GiB), nine sixteenths of a [`BIG_CARD`] (32 GB: 18 GiB), and 1.5 GiB otherwise.
 fn upload_budget(var: Option<&str>, vram: Option<u64>) -> u64 {
-    let default = vram.map_or(UPLOAD_DEFAULT, |v| v / 8 * 3);
+    let default = vram.map_or(UPLOAD_DEFAULT, |v| if v >= BIG_CARD { v / 16 * 9 } else { v / 8 * 3 });
     if let Some(v) = var
         && explicit_upload(var).is_none()
         && v.trim() != "0"
@@ -239,11 +248,13 @@ fn explicit_upload(var: Option<&str>) -> Option<u64> {
 }
 
 /// The default cap plus what the upload cache holds beyond the 1.5 GiB the default cap already
-/// leaves room for, never above three quarters of the card's memory when that is known.
+/// leaves room for, never above three quarters of the card's memory when that is known; a card of
+/// [`BIG_CARD`] or more gets all of its memory but [`spare`].
 fn default_cap_for(t: wgpu::DeviceType, vram: Option<u64>, upload: u64) -> u64 {
     let base = default_cap(t, vram);
     let cap = base.saturating_add(upload.saturating_sub(UPLOAD_DEFAULT));
     match vram {
+        Some(v) if t == wgpu::DeviceType::DiscreteGpu && v >= BIG_CARD => (v - spare(v)).max(base),
         Some(v) if t == wgpu::DeviceType::DiscreteGpu => cap.min((v / 4).saturating_mul(3)).max(base),
         _ => cap,
     }
@@ -614,7 +625,7 @@ mod tests {
     fn a_bad_cap_override_keeps_the_default_cap_and_budget() {
         let d = wgpu::DeviceType::DiscreteGpu;
         let unset = MemCap::from_envs(None, None, d, Some(32 * GIB));
-        assert_eq!((unset.cap(), unset.upload_budget()), (3 * GIB + 21 * GIB / 2, 12 * GIB as usize));
+        assert_eq!((unset.cap(), unset.upload_budget()), (28 * GIB, 18 * GIB as usize));
         for bad in ["", "lots", "-1", "1.5", "17592186044416"] {
             let m = MemCap::from_envs(Some(bad), None, d, Some(32 * GIB));
             assert_eq!((m.cap(), m.upload_budget()), (unset.cap(), unset.upload_budget()), "{bad:?}");
@@ -639,23 +650,28 @@ mod tests {
         let d = wgpu::DeviceType::DiscreteGpu;
         assert_eq!(upload_budget(None, None), 3 * GIB / 2, "unknown memory: the former fixed budget");
         assert_eq!(upload_budget(None, Some(4 * GIB)), 3 * GIB / 2);
-        assert_eq!(upload_budget(None, Some(32 * GIB)), 12 * GIB);
+        assert_eq!(upload_budget(None, Some(32 * GIB)), 18 * GIB);
         assert_eq!(upload_budget(None, Some(2 * GIB)), 768 * MIB);
         assert_eq!(upload_budget(Some("24000"), Some(2 * GIB)), 24000 * MIB, "the override wins");
-        assert_eq!(upload_budget(Some("0"), Some(32 * GIB)), 12 * GIB, "0 is the default");
+        assert_eq!(upload_budget(Some("0"), Some(32 * GIB)), 18 * GIB, "0 is the default");
         for bad in ["", "lots", "-1", "99999999999999999999"] {
             assert_eq!(upload_budget(Some(bad), None), 3 * GIB / 2, "{bad:?}");
         }
-        // The cap grows with the budget, never above three quarters of a known card.
+        // The cap grows with the budget, never above three quarters of a known small card; a big
+        // card is used whole but its spare.
         assert_eq!(default_cap_for(d, None, 3 * GIB / 2), 3 * GIB);
-        assert_eq!(default_cap_for(d, Some(32 * GIB), 12 * GIB), 3 * GIB + 21 * GIB / 2);
-        assert_eq!(default_cap_for(d, Some(32 * GIB), 40 * GIB), 24 * GIB);
+        assert_eq!(default_cap_for(d, Some(32 * GIB), 12 * GIB), 28 * GIB);
+        assert_eq!(default_cap_for(d, Some(32 * GIB), 40 * GIB), 28 * GIB);
+        assert_eq!(default_cap_for(d, Some(6 * GIB), 9 * GIB), 9 * GIB / 2);
         assert_eq!(default_cap_for(d, Some(2 * GIB), 768 * MIB), 3 * GIB / 2);
         assert_eq!(default_cap_for(wgpu::DeviceType::IntegratedGpu, None, 3 * GIB / 2), 2 * GIB);
-        // A card of any size: the default budget and cap leave a quarter of the memory free.
+        // A card of any size: the default cap leaves a quarter of a small card free and at least
+        // 2 GiB (and an eighth) of a big one, and the default budget fits inside the cap.
         for gb in [4, 6, 8, 12, 16, 24, 32] {
             let v = gb * GIB;
-            assert!(default_cap_for(d, Some(v), upload_budget(None, Some(v))) <= v / 4 * 3, "{gb} GB");
+            let (budget, cap) = (upload_budget(None, Some(v)), default_cap_for(d, Some(v), upload_budget(None, Some(v))));
+            let free = if v >= BIG_CARD { (v / 8).max(2 * GIB) } else { v / 4 };
+            assert!(cap + free <= v && budget < cap, "{gb} GB");
         }
         // An explicit cap is not changed by the budget; the context takes both.
         let m = MemCap::from_envs(Some("4096"), Some("9000"), d, Some(32 * GIB));
@@ -672,9 +688,9 @@ mod tests {
         let m = MemCap::from_envs(Some("2048"), None, d, Some(2 * GIB));
         assert_eq!((m.cap(), m.upload_budget()), (2 * GIB, 768 * MIB as usize));
         let m = MemCap::from_envs(Some("0"), None, d, Some(32 * GIB));
-        assert_eq!((m.cap(), m.upload_budget()), (0, 12 * GIB as usize));
+        assert_eq!((m.cap(), m.upload_budget()), (0, 18 * GIB as usize));
         let m = MemCap::from_envs(None, Some("9000"), d, Some(32 * GIB));
-        assert_eq!((m.cap(), m.upload_budget()), (3 * GIB + 9000 * MIB - 3 * GIB / 2, 9000 * MIB as usize));
+        assert_eq!((m.cap(), m.upload_budget()), (28 * GIB, 9000 * MIB as usize), "a big card's cap does not shrink with the budget");
         assert_eq!(MemCap::from_env(None, d, None).upload_budget(), 3 * GIB as usize / 2);
     }
 
