@@ -105,6 +105,10 @@ pub struct SurfaceSetup {
     pub region: Vec<[f64; 2]>,
     /// The four target corners (layer pixels): top-left, top-right, bottom-right, bottom-left.
     pub corners: [[f64; 2]; 4],
+    /// Corrections: on frame `.0` the corners are exactly `.1` (layer pixels, same order as
+    /// `corners`). Each becomes a trusted reference; the frames between two references are
+    /// solved from both sides and the more confident result wins.
+    pub pins: Vec<(usize, [[f64; 2]; 4])>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -690,6 +694,9 @@ type Progress<'a> = dyn FnMut(usize, usize) -> bool + 'a;
 struct Run<'a> {
     cx: Ctx,
     refs: Vec<RefFrame>,
+    /// The references the running pass may use: its anchor's own (first) and the ones trusted
+    /// since. A pin is a correction of the original, so a pass from it never goes back to it.
+    family: Vec<usize>,
     out: Vec<Option<(FrameStatus, Solved)>>,
     first: usize,
     fetch: &'a mut Fetch<'a>,
@@ -718,11 +725,13 @@ impl Run<'_> {
 
     /// References to try for `pred`, nearest pose first, the original always among them.
     fn ref_order(&self, pred: &Homography) -> Vec<usize> {
-        let mut idx: Vec<usize> = (0..self.refs.len()).collect();
+        let mut idx = self.family.clone();
         idx.sort_by(|a, b| self.cx.pose_dist(&self.refs[*a].h, pred).total_cmp(&self.cx.pose_dist(&self.refs[*b].h, pred)));
         idx.truncate(2);
-        if !idx.contains(&0) {
-            idx.push(0);
+        if let Some(own) = self.family.first()
+            && !idx.contains(own)
+        {
+            idx.push(*own);
         }
         idx
     }
@@ -789,8 +798,9 @@ impl Run<'_> {
         }
         let Some((mut s, ri)) = best else { return (if cut { FrameStatus::Cut } else { FrameStatus::Lost }, None) };
         // Re-match to the original reference to cancel drift picked up through a later one.
-        if ri != 0
-            && let Some(r0) = self.refs.first()
+        let own = self.family.first().copied().unwrap_or(0);
+        if ri != own
+            && let Some(r0) = self.refs.get(own)
             && let Some(s0) = self.cx.solve(cur, &s.h, r0, 3, prev.as_ref(), &ex)
             && s0.conf >= 0.9 * s.conf
         {
@@ -807,9 +817,10 @@ impl Run<'_> {
     }
 
     /// Frames `order` in sequence, starting from the reference pose.
-    fn pass(&mut self, order: &[usize], mut ch: Chain, progress: &mut Progress<'_>, done: &mut usize, total: usize) -> bool {
+    fn pass(&mut self, order: &[usize], base: usize, mut ch: Chain, progress: &mut Progress<'_>, done: &mut usize, total: usize) -> bool {
+        self.family = vec![base];
         for &t in order {
-            if !progress(*done, total) {
+            if !progress((*done).min(total), total) {
                 return false;
             }
             *done += 1;
@@ -841,6 +852,7 @@ impl Run<'_> {
                         let ex = move |q: [f64; 2]| excl(t, sp.layer(q));
                         if let Some(r) = self.cx.make_ref(&cur, &s.h, &ex) {
                             self.refs.push(r);
+                            self.family.push(self.refs.len() - 1);
                         }
                     }
                 }
@@ -859,9 +871,12 @@ impl Run<'_> {
 
     fn put(&mut self, t: usize, status: FrameStatus, s: Option<Solved>) {
         let i = t - self.first;
-        let hold = self.out.get(i).and_then(|o| o.as_ref()).is_some();
-        if hold && s.is_none() {
-            return;
+        let old = self.out.get(i).and_then(|o| o.as_ref());
+        match (old, &s) {
+            (Some(_), None) => return,
+            // Two passes met on this frame: the more confident measurement stays.
+            (Some((st, o)), Some(n)) if st.measured() && o.conf >= n.conf => return,
+            _ => {}
         }
         let s = s.unwrap_or(Solved { h: Homography::IDENTITY, features: 0, inliers: 0, cells: 0, rms: 0.0, conf: 0.0 });
         if let Some(slot) = self.out.get_mut(i) {
@@ -902,22 +917,39 @@ pub fn track_surface(
     let ex0 = |q: [f64; 2]| exclude(rf, space.layer(q));
     let r0 = cx.make_ref(&base, &Homography::IDENTITY, &ex0)?;
     let n = last - first + 1;
-    let mut run = Run { cx, refs: vec![r0], out: (0..n).map(|_| None).collect(), first, fetch, excl: exclude, cuts: vec![] };
+    let mut run = Run { cx, refs: vec![r0], family: vec![0], out: (0..n).map(|_| None).collect(), first, fetch, excl: exclude, cuts: vec![] };
     let ref_sol = Solved { h: Homography::IDENTITY, features: run.refs[0].feats.len(), inliers: run.refs[0].feats.len(), cells: 12, rms: 0.0, conf: 1.0 };
     run.out[rf - first] = Some((FrameStatus::Reference, ref_sol));
-    let seed = || Chain {
-        good: Some(Homography::IDENTITY),
-        h1: Some(Homography::IDENTITY),
-        h2: None,
-        thumb: Some(base.thumb.clone()),
-        lost: false,
-        ..Default::default()
-    };
+    // Anchors: the reference frame and every usable pin, each with its pose and thumbnail.
+    let mut anchors: Vec<(usize, Homography, Vec<f32>, usize)> = vec![(rf, Homography::IDENTITY, base.thumb.clone(), 0)];
+    for (pf, pc) in &setup.pins {
+        if *pf < first || *pf > last || anchors.iter().any(|a| a.0 == *pf) {
+            continue;
+        }
+        let Some(h) = Homography::from_points(target, pc.map(|p| space.plane(p))) else { continue };
+        let Some((img, off)) = (run.fetch)(*pf) else { continue };
+        if off != space.offset {
+            continue;
+        }
+        let pp = prep(&img, off, factor);
+        let ex = |q: [f64; 2]| exclude(*pf, space.layer(q));
+        let Some(r) = run.cx.make_ref(&pp, &h, &ex) else { continue };
+        run.refs.push(r);
+        let n_feat = run.refs.last().map_or(0, |r| r.feats.len());
+        run.out[*pf - first] = Some((FrameStatus::Reference, Solved { h, features: n_feat, inliers: n_feat, cells: 12, rms: 0.0, conf: 1.0 }));
+        anchors.push((*pf, h, pp.thumb, run.refs.len() - 1));
+    }
+    anchors.sort_by_key(|a| a.0);
     let mut done = 0;
-    let fwd: Vec<usize> = (rf + 1..=last).collect();
-    let bwd: Vec<usize> = (first..rf).rev().collect();
-    if !run.pass(&fwd, seed(), progress, &mut done, n) || !run.pass(&bwd, seed(), progress, &mut done, n) {
-        return None;
+    let seed = |h: Homography, thumb: &Vec<f32>| Chain { good: Some(h), h1: Some(h), h2: None, thumb: Some(thumb.clone()), lost: false, ..Default::default() };
+    for (k, (a, h, thumb, own)) in anchors.iter().enumerate() {
+        let next = anchors.get(k + 1).map_or(last + 1, |n| n.0);
+        let prev = if k == 0 { first } else { anchors[k - 1].0 + 1 };
+        let fwd: Vec<usize> = (a + 1..next).collect();
+        let bwd: Vec<usize> = (prev..*a).rev().collect();
+        if !run.pass(&fwd, *own, seed(*h, thumb), progress, &mut done, n) || !run.pass(&bwd, *own, seed(*h, thumb), progress, &mut done, n) {
+            return None;
+        }
     }
     if !run.fill_gaps(first, progress) {
         return None;
@@ -1235,6 +1267,7 @@ mod tests {
             last: n - 1,
             region: vec![[60.0, 35.0], [250.0, 35.0], [250.0, 135.0], [60.0, 135.0]],
             corners: [[80.0, 60.0], [150.0, 60.0], [150.0, 90.0], [80.0, 90.0]],
+            pins: vec![],
         };
         let opts = SurfaceOptions { analysis_side: 320, ..Default::default() };
         let mut cache: Vec<(usize, Arc<Image>)> = vec![];
@@ -1303,6 +1336,7 @@ mod tests {
             last: 3,
             region: vec![[60.0, 35.0], [250.0, 35.0], [250.0, 135.0], [60.0, 135.0]],
             corners: [[80.0, 60.0], [150.0, 60.0], [150.0, 90.0], [80.0, 90.0]],
+            pins: vec![],
         };
         let opts = SurfaceOptions { analysis_side: 320, cells: [0, 0], per_cell: 0, max_refs: 0, ..Default::default() };
         let shot = Shot { flicker: false, sparks: false, black: 0..0, cut_at: None, pose: gentle };
@@ -1337,6 +1371,7 @@ mod tests {
             last: 6,
             region: vec![[60.0, 35.0], [250.0, 35.0], [250.0, 135.0], [60.0, 135.0]],
             corners: [[80.0, 60.0], [150.0, 60.0], [150.0, 90.0], [80.0, 90.0]],
+            pins: vec![],
         };
         let shot = Shot { flicker: false, sparks: false, black: 0..0, cut_at: None, pose: gentle };
         let mut fetch = |t: usize| -> Option<(Arc<Image>, [f64; 2])> { Some((Arc::new(shot.frame(t)), [0.0; 2])) };
@@ -1351,5 +1386,39 @@ mod tests {
         for k in 12..20 {
             assert!(!t.frames[k].visible, "frame {k} after the cut must not be tracked");
         }
+    }
+
+    #[test]
+    fn a_pinned_frame_is_exact_and_pulls_its_neighbours_but_not_the_reference() {
+        let corners = [[80.0, 60.0], [150.0, 60.0], [150.0, 90.0], [80.0, 90.0]];
+        let shift = [5.0, 3.0];
+        let r0 = gentle(0).inverse().unwrap_or(Homography::IDENTITY);
+        let pinned = [0, 1, 2, 3].map(|j| {
+            let q = gentle(10).apply(r0.apply(corners[j]));
+            [q[0] + shift[0], q[1] + shift[1]]
+        });
+        let setup = SurfaceSetup {
+            ref_frame: 0,
+            first: 0,
+            last: 19,
+            region: vec![[60.0, 35.0], [250.0, 35.0], [250.0, 135.0], [60.0, 135.0]],
+            corners,
+            pins: vec![(10, pinned)],
+        };
+        let shot = Shot { flicker: false, sparks: false, black: 0..0, cut_at: None, pose: gentle };
+        let mut fetch = |t: usize| -> Option<(Arc<Image>, [f64; 2])> { Some((Arc::new(shot.frame(t)), [0.0; 2])) };
+        let opts = SurfaceOptions { analysis_side: 320, ..Default::default() };
+        let t = track_surface(&setup, &opts, &mut fetch, &|_, _| false, &mut |_, _| true).expect("a track");
+        assert_eq!(t.frames[10].status, FrameStatus::Reference);
+        for j in 0..4 {
+            assert!(dist(t.frames[10].corners[j], pinned[j]) < 0.05, "pin corner {j}: {:?} vs {:?}", t.frames[10].corners[j], pinned[j]);
+        }
+        // Next to the pin the corners carry the correction; the reference frame keeps its own.
+        let want = (0..4).map(|j| {
+            let q = gentle(11).apply(r0.apply(corners[j]));
+            dist(t.frames[11].corners[j], [q[0] + shift[0], q[1] + shift[1]])
+        });
+        assert!(want.fold(0.0, f64::max) < 1.5, "frame 11 does not follow the pin");
+        assert!(err(&t, 0, gentle) < 0.05, "the pin moved the reference frame");
     }
 }

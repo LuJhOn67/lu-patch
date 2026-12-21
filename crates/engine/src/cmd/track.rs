@@ -74,7 +74,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Planar Surface",
             [],
             None,
-            "{layer?, target: layer, region: [[x,y]..] (tracking polygon, layer px, on the reference frame), corners?: [[x,y]x4] (target corners UL,UR,LR,LL on the same surface; default the polygon's box), ref? (s, default the CTI), start? (s), end? (s), exclude?: [[x,y,w,h]..] (layer px the tracker ignores), hideLost?: key the target's Opacity to 0 where the wall is not trustworthy, options?: {cells, perCell, inlierPx, ...}, wait?: block until done}",
+            "{layer?, target: layer, region: [[x,y]..] (tracking polygon, layer px, on the reference frame), corners?: [[x,y]x4] (target corners UL,UR,LR,LL on the same surface; default the polygon's box), ref? (s, default the CTI), start? (s), end? (s), exclude?: [[x,y,w,h]..] (layer px the tracker ignores), pins?: [{time (s), corners: [[x,y]x4]}] (frames you corrected by hand: exact, and trusted references), hideLost?: key the target's Opacity to 0 where the wall is not trustworthy, options?: {cells, perCell, inlierPx, ...}, wait?: block until done}",
             can_track,
             surface
         ),
@@ -667,12 +667,21 @@ fn surface(s: &mut Session, p: &V) -> Result<V> {
     if times.len() < 2 {
         return Err(bad(C, "nothing to analyze (at the layer's end)"));
     }
+    let at = |v: &V| times.iter().position(|t| (t.seconds() - v.as_f64().unwrap_or(f64::NAN)).abs() * 2.0 <= fd.seconds());
+    let pins = match p.get("pins") {
+        None => vec![],
+        Some(v) => v
+            .as_array()
+            .and_then(|a| a.iter().map(|q| Some((at(q.get("time")?)?, <[[f64; 2]; 4]>::try_from(points_p(q, "corners")?).ok()?))).collect::<Option<Vec<_>>>())
+            .ok_or_else(|| bad(C, "`pins`: [{time (s, inside the analysed range), corners: [[x,y]x4]}]"))?,
+    };
     let setup = effectcraft_track::surface::SurfaceSetup {
         ref_frame,
         first: 0,
         last: times.len() - 1,
         region,
         corners: [corners[0], corners[1], corners[2], corners[3]],
+        pins,
     };
     let work = crate::surface_track::SurfaceWork {
         project: s.project.clone(),

@@ -470,6 +470,13 @@ fn surface_track_refuses_a_bad_request_and_a_featureless_polygon() {
     for bad in [json!({"target": solid.0}), json!({"target": clip.0, "region": [[0, 0], [9, 0], [9, 9]]}), json!({"region": [[0, 0], [9, 0]]})] {
         assert!(s.execute("track.surface", bad).is_err());
     }
+    // A pin outside the analysed range (or without corners) is refused before anything runs.
+    for pin in [json!({"time": 99.0, "corners": [[0, 0], [9, 0], [9, 9], [0, 9]]}), json!({"time": 0.04})] {
+        let mut p = ok.clone();
+        p["pins"] = json!([pin]);
+        let err = s.execute("track.surface", p).unwrap_err().to_string();
+        assert!(err.contains("pins"), "{err}");
+    }
     // A flat frame has nothing to follow: an error, and no Corner Pin is written.
     let err = s.execute("track.surface", ok).unwrap_err().to_string();
     assert!(err.contains("trackable detail"), "{err}");

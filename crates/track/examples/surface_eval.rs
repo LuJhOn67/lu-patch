@@ -185,7 +185,7 @@ fn main() {
         let target = [[cx - hw, cy - hh], [cx + hw, cy - hh], [cx + hw, cy + hh], [cx - hw, cy + hh]];
         // New tracker.
         let rf = seg.ref_frame.unwrap_or(seg.start);
-        let setup = SurfaceSetup { ref_frame: rf, first: seg.start, last: seg.end, region: seg.region.clone(), corners: target };
+        let setup = SurfaceSetup { ref_frame: rf, first: seg.start, last: seg.end, region: seg.region.clone(), corners: target, pins: vec![] };
         let opts = SurfaceOptions::default();
         let foot_cell = std::cell::RefCell::new(&mut foot);
         let mut fetch = |t: usize| -> Option<(Arc<Image>, [f64; 2])> { Some((foot_cell.borrow_mut().image(t), [0.0; 2])) };
