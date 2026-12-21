@@ -11,7 +11,7 @@
    - يفصل عند القطّات، ويقبل تصحيحاً يدوياً (pins) يعيد حل الجزء بين أقرب مرجعين.
    - أوامر: `track.surface` (يكتب `Corner Pin`، ويخفي الكلمة وقت ما السطح مو موثوق)، و`track.surfaceExport` (JSON: الزوايا والثقة وحالة كل فريم)، و`track.stop` للإلغاء. كلها تشتغل من سطر الأوامر، والتراجع خطوة وحدة.
    - الكود: `crates/track/src/surface.rs` و`crates/engine/src/analysis/surface_track.rs`.
-2. **تصدير NVENC (تجريبي)**: يشغّل `ffmpeg` خارجياً (`h264_nvenc` و`hevc_nvenc` و`av1_nvenc`) على كرت NVIDIA بدل الـ encoders الداخلية. يتفعّل بـ `EFFECTCRAFT_ENCODER=nvenc`، ويرجع للـ encoders الداخلية إذا ffmpeg ما اشتغل. اختُبر على كرت واحد فقط.
+2. **تصدير NVENC (تجريبي)**: يشغّل `ffmpeg` خارجياً (`h264_nvenc` و`hevc_nvenc` و`av1_nvenc`) على كرت NVIDIA بدل الـ encoders الداخلية. يتفعّل بـ `EFFECTCRAFT_ENCODER=nvenc`، ويرجع للـ encoders الداخلية إذا ffmpeg ما اشتغل. ما تحقق منه كاتب هذا الملف على كرت فعلي.
 
 ### شنو ما اشتغل أو ما انختبر (بصراحة)
 - ما في واجهة بعد لرسم المضلع أو معاينة الشبكة. الاستعمال حالياً بالأوامر.
@@ -59,7 +59,7 @@ cargo test -p effectcraft-engine --lib tests::track
    - Cut detection, and manual pins that re-solve the part between the nearest two references.
    - Commands: `track.surface` (writes a `Corner Pin`, optionally hides the layer where the surface is not trusted), `track.surfaceExport` (JSON with corners, confidence and per-frame status), `track.stop` to cancel. All work from the CLI; one undo step.
    - Code: `crates/track/src/surface.rs`, `crates/engine/src/analysis/surface_track.rs`.
-2. **NVENC export (experimental)**: pipes frames to an external `ffmpeg` (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`) on an NVIDIA card instead of the built-in encoders. Enabled with `EFFECTCRAFT_ENCODER=nvenc`; falls back to the built-in encoders if ffmpeg fails. Tested on one card only.
+2. **NVENC export (experimental)**: pipes frames to an external `ffmpeg` (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`) on an NVIDIA card instead of the built-in encoders. Enabled with `EFFECTCRAFT_ENCODER=nvenc`; falls back to the built-in encoders if ffmpeg fails. The author of this file has not verified it on a real card.
 
 ### What did not work or is not tested (honestly)
 - There is no UI yet to draw the polygon or preview the grid; use the commands for now.
