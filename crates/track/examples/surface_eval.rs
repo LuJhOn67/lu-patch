@@ -23,7 +23,9 @@ use rayon::prelude::*;
 use serde::Deserialize;
 
 /// Screen-fixed game interface and the player's weapon (x0, y0, x1, y1 in source pixels): what a
-/// user would paint as exclusion masks. Both trackers' scores ignore points inside them.
+/// user would paint as exclusion masks. Both trackers' scores ignore points inside them. These are
+/// the defaults of a plain list `segments.json` (the 1920 x 1080 `base.mp4` clips); an object
+/// `segments.json` brings its own size, frame rate and rectangles.
 const EXCLUDE: [[f64; 4]; 7] = [
     [0.0, 0.0, 720.0, 300.0],
     [480.0, 0.0, 1500.0, 95.0],
@@ -34,12 +36,18 @@ const EXCLUDE: [[f64; 4]; 7] = [
     [600.0, 830.0, 1330.0, 1080.0],
 ];
 
-fn excluded(p: [f64; 2]) -> bool {
-    EXCLUDE.iter().any(|r| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3])
+fn excluded(rects: &[[f64; 4]], p: [f64; 2]) -> bool {
+    rects.iter().any(|r| p[0] >= r[0] && p[0] <= r[2] && p[1] >= r[1] && p[1] <= r[3])
 }
 
-const W: usize = 1920;
-const H: usize = 1080;
+/// `segments.json`: a plain list of clips (1920 x 1080 at 60 fps, the default exclusion
+/// rectangles), or an object that says how the footage was extracted.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Config {
+    List(Vec<Seg>),
+    Full { width: usize, height: usize, fps: f64, exclude: Vec<[f64; 4]>, segments: Vec<Seg> },
+}
 
 #[derive(Deserialize)]
 struct Seg {
@@ -53,6 +61,9 @@ struct Seg {
 }
 
 struct Footage {
+    w: usize,
+    h: usize,
+    fps: f64,
     file: File,
     index: HashMap<usize, usize>,
     cache: Vec<(usize, Arc<Image>)>,
@@ -61,8 +72,8 @@ struct Footage {
 impl Footage {
     fn raw(&mut self, n: usize) -> Vec<u8> {
         let i = self.index[&n];
-        let mut buf = vec![0u8; W * H * 3];
-        self.file.seek(SeekFrom::Start((i * W * H * 3) as u64)).expect("seek");
+        let mut buf = vec![0u8; self.w * self.h * 3];
+        self.file.seek(SeekFrom::Start((i * self.w * self.h * 3) as u64)).expect("seek");
         self.file.read_exact(&mut buf).expect("read");
         buf
     }
@@ -71,7 +82,7 @@ impl Footage {
             return i.clone();
         }
         let raw = self.raw(n);
-        let mut img = Image::new(W as u32, H as u32);
+        let mut img = Image::new(self.w as u32, self.h as u32);
         img.data
             .par_iter_mut()
             .enumerate()
@@ -169,9 +180,16 @@ fn main() {
         .map(|j| serde_json::from_str(j).expect("--options: a JSON object of SurfaceOptions"))
         .unwrap_or_default();
     let only: Option<usize> = args.iter().position(|a| a == "--only").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
-    let segs: Vec<Seg> = serde_json::from_str(&std::fs::read_to_string(dir.join("segments.json")).expect("segments.json")).expect("parse");
+    let config: Config = serde_json::from_str(&std::fs::read_to_string(dir.join("segments.json")).expect("segments.json")).expect("parse segments.json");
+    let (w, h, fps, excl, segs) = match config {
+        Config::List(segs) => (1920, 1080, 60.0, EXCLUDE.to_vec(), segs),
+        Config::Full { width, height, fps, exclude, segments } => (width, height, fps, exclude, segments),
+    };
     let list: Vec<usize> = std::fs::read_to_string(dir.join("list.txt")).expect("list").split_whitespace().filter_map(|s| s.parse().ok()).collect();
     let mut foot = Footage {
+        w,
+        h,
+        fps,
         file: File::open(dir.join("cache/frames.raw")).expect("frames.raw"),
         index: list.iter().enumerate().map(|(i, n)| (*n, i)).collect(),
         cache: vec![],
@@ -196,7 +214,7 @@ fn main() {
         let opts = options.clone();
         let foot_cell = std::cell::RefCell::new(&mut foot);
         let mut fetch = |t: usize| -> Option<(Arc<Image>, [f64; 2])> { Some((foot_cell.borrow_mut().image(t), [0.0; 2])) };
-        let track: SurfaceTrack = track_surface(&setup, &opts, &mut fetch, &|_, p| excluded(p), &mut |_, _| true).expect("surface track");
+        let track: SurfaceTrack = track_surface(&setup, &opts, &mut fetch, &|_, p| excluded(&excl, p), &mut |_, _| true).expect("surface track");
         let t_new = t0.elapsed().as_secs_f64();
         // Old tracker: frame to frame, accumulated.
         let t1 = std::time::Instant::now();
@@ -223,7 +241,7 @@ fn main() {
             track.frames.iter().map(|f| (f.visible, format!("{:?}", f.status).to_lowercase(), Homography(f.homography), f.corners)).collect();
         // Independent check points on the reference frame.
         let mut cps = check_points(&first, [0.0; 2], &seg.region, &track.ref_features, 6.0, 120);
-        cps.retain(|c| !excluded(c.pos));
+        cps.retain(|c| !excluded(&excl, c.pos));
         let s_old = score(&mut foot, seg, &cps, &old_poses);
         let s_new = score(&mut foot, seg, &cps, &new_poses);
         println!("[{}] {} ({} frames, {} check points) new {:.1}s old {:.1}s", si, seg.name, n, cps.len(), t_new, t_old);
@@ -266,12 +284,14 @@ fn main() {
     println!("{md}");
 }
 
-/// Old | new side by side at a quarter of the speed (15 fps for 60 fps footage): a test grid
+/// Old | new side by side at a quarter of the speed (a quarter of the footage's frame rate): a test grid
 /// pinned to the tracked surface, with a bar on top (green tracked, amber weak, blue bridged,
 /// red hidden).
 fn make_video(foot: &mut Footage, res: &Path, si: usize, seg: &Seg, target: &[[f64; 2]; 4], old: &Score, new: &Score) {
     let out = res.join(format!("compare_{si}.mp4"));
-    let (cw, ch) = (960usize, 540usize);
+    let cw = 960usize;
+    let ch = cw * foot.h / foot.w;
+    let sc = foot.w as f64 / cw as f64;
     let mut ff = Command::new("ffmpeg")
         .args([
             "-v",
@@ -284,7 +304,7 @@ fn make_video(foot: &mut Footage, res: &Path, si: usize, seg: &Seg, target: &[[f
             "-s",
             &format!("{}x{}", cw * 2, ch),
             "-framerate",
-            "15",
+            &format!("{}", foot.fps / 4.0),
             "-i",
             "pipe:0",
             "-c:v",
@@ -309,13 +329,13 @@ fn make_video(foot: &mut Footage, res: &Path, si: usize, seg: &Seg, target: &[[f
             let inv = Homography(r.h).inverse();
             for y in 0..ch {
                 for x in 0..cw {
-                    let src = (y * 2 * W + x * 2) * 3;
+                    let src = (((y as f64 * sc) as usize) * foot.w + (x as f64 * sc) as usize) * 3;
                     let dst = (y * cw * 2 + half * cw + x) * 3;
                     let mut px = [raw[src] as f32, raw[src + 1] as f32, raw[src + 2] as f32];
                     if r.visible
                         && let Some(inv) = &inv
                     {
-                        let u = inv.apply([x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0]);
+                        let u = inv.apply([(x as f64 + 0.5) * sc, (y as f64 + 0.5) * sc]);
                         let (a, b) = ((u[0] - inner[0][0]) / tw, (u[1] - inner[0][1]) / th);
                         if (0.0..=1.0).contains(&a) && (0.0..=1.0).contains(&b) {
                             let line = |v: f64, n: f64| (v * n - (v * n).round()).abs() < 0.04;
