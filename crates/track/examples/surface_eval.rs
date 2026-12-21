@@ -161,6 +161,13 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = PathBuf::from(args.get(1).expect("usage: surface_eval <dir> [--video]"));
     let video = args.iter().any(|a| a == "--video");
+    // `--options '{"maxRefs":1}'` overrides the tracker's defaults (the same JSON `track.surface` takes).
+    let options: SurfaceOptions = args
+        .iter()
+        .position(|a| a == "--options")
+        .and_then(|i| args.get(i + 1))
+        .map(|j| serde_json::from_str(j).expect("--options: a JSON object of SurfaceOptions"))
+        .unwrap_or_default();
     let only: Option<usize> = args.iter().position(|a| a == "--only").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
     let segs: Vec<Seg> = serde_json::from_str(&std::fs::read_to_string(dir.join("segments.json")).expect("segments.json")).expect("parse");
     let list: Vec<usize> = std::fs::read_to_string(dir.join("list.txt")).expect("list").split_whitespace().filter_map(|s| s.parse().ok()).collect();
@@ -186,7 +193,7 @@ fn main() {
         // New tracker.
         let rf = seg.ref_frame.unwrap_or(seg.start);
         let setup = SurfaceSetup { ref_frame: rf, first: seg.start, last: seg.end, region: seg.region.clone(), corners: target, pins: vec![] };
-        let opts = SurfaceOptions::default();
+        let opts = options.clone();
         let foot_cell = std::cell::RefCell::new(&mut foot);
         let mut fetch = |t: usize| -> Option<(Arc<Image>, [f64; 2])> { Some((foot_cell.borrow_mut().image(t), [0.0; 2])) };
         let track: SurfaceTrack = track_surface(&setup, &opts, &mut fetch, &|_, p| excluded(p), &mut |_, _| true).expect("surface track");
