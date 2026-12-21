@@ -61,6 +61,10 @@ struct Seg {
     #[serde(default, rename = "ref")]
     ref_frame: Option<usize>,
     region: Vec<[f64; 2]>,
+    /// More exclusion rectangles for this clip only: what is not on the surface (a tree in front
+    /// of the wall, a game marker). The tracker skips them and no check point is taken there.
+    #[serde(default)]
+    exclude: Vec<[f64; 4]>,
 }
 
 struct Footage {
@@ -207,6 +211,7 @@ fn main() {
         "| clip | method | frames | valid % | false lock | median slip (px) | p95 slip (px) | longest outage | recovery frames |\n|---|---|---|---|---|---|---|---|---|\n",
     );
     for (si, seg) in segs.iter().enumerate() {
+        let excl: Vec<[f64; 4]> = excl.iter().chain(&seg.exclude).copied().collect();
         if only.is_some_and(|o| o != si) {
             continue;
         }
