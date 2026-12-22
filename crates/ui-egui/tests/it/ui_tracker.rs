@@ -194,6 +194,8 @@ fn surface_pin_section_runs_the_command_and_shows_the_result() {
     s.surface_error = None;
     s.execute("effect.apply", json!({"effect": "ec.distort.cornerpin", "layers": [target.0]})).unwrap();
     let effect = s.active_comp().unwrap().layer(target).unwrap().effects().unwrap().groups().next().unwrap().uid;
+    // The pin is found by its name, as after a reopen, so the group must carry the surface name.
+    s.execute("prop.renameGroup", json!({"comp": comp.0, "layer": target.0, "prop": effect, "name": effectcraft_engine::surface_track::SURFACE_PIN})).unwrap();
     let frame = |frame, status| FrameSolution {
         frame,
         status,

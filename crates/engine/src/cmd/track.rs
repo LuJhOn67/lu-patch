@@ -710,7 +710,7 @@ fn surface(s: &mut Session, p: &V) -> Result<V> {
     let animated = comp.layer(target).and_then(|l| l.transform()).and_then(|t| t.get("opacity")).is_some_and(|pr| !pr.keys.is_empty());
     // `update` re-solves a part of the shot into the Corner Pin the last run wrote; the rest stays.
     let update = if b_p(p, "update").unwrap_or(false) {
-        match s.surface_effect.filter(|e| e.comp == cid && e.target == target) {
+        match s.surface_effect.filter(|e| e.comp == cid && e.target == target).or_else(|| crate::surface_track::pin_of(&s.project, cid, target)) {
             Some(e) => Some(e),
             None => return Err(bad(C, "`update`: nothing to update on this target (run track.surface without `update` first)")),
         }

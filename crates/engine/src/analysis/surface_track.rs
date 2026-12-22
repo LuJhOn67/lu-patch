@@ -52,6 +52,16 @@ pub struct SurfaceEffect {
     pub hid: bool,
 }
 
+/// The Corner Pin a surface track wrote on `target`, found by its name: it survives a reopen,
+/// unlike `Session::surface_effect`. Opacity counts as hiding letters only when it has a 0 key
+/// (what a hiding run writes); a shot whose own animation fades to 0 is taken for one too.
+pub(crate) fn pin_of(p: &Project, cid: ItemId, target: LayerId) -> Option<SurfaceEffect> {
+    let layer = p.comp(cid)?.layer(target)?;
+    let effect = layer.effects()?.groups().find(|g| g.name == SURFACE_PIN)?.uid;
+    let hid = layer.transform().and_then(|t| t.get("opacity")).is_some_and(|pr| pr.keys.iter().any(|k| k.value == Value::Scalar(0.0)));
+    Some(SurfaceEffect { comp: cid, target, effect, hid })
+}
+
 /// The whole result, or nothing (cancelled, or no detail inside the polygon).
 pub type SurfaceOut = Mutex<Option<SurfaceTrack>>;
 

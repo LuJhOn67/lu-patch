@@ -3,6 +3,7 @@
 
 use effectcraft_engine::geom::{Mat3, vec2 as gv2};
 use effectcraft_engine::project::{Comp, GroupKind, LayerId, MaskMode, Uid};
+use effectcraft_engine::surface_track::SURFACE_PIN;
 use effectcraft_engine::time::Tick;
 use effectcraft_engine::track::surface::{FrameSolution, FrameStatus};
 use egui::{Align2, Color32, Pos2, Rect, Stroke, StrokeKind, pos2, vec2};
@@ -14,19 +15,16 @@ use crate::i18n::tr;
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
-/// Whether `target` still carries the Corner Pin the last surface track of this comp wrote.
-fn live_pin(app: &EffectcraftApp, comp: &Comp, target: LayerId) -> bool {
-    app.session.surface_effect.is_some_and(|e| {
-        Some(e.comp) == app.session.state.active_comp
-            && e.target == target
-            && comp.layer(target).and_then(|l| l.effects()).is_some_and(|fx| fx.groups().any(|g| g.uid == e.effect))
-    })
+/// Whether `target` carries the Corner Pin a surface track wrote (found by name, so a reopened
+/// project still has it).
+fn has_pin(comp: &Comp, target: LayerId) -> bool {
+    comp.layer(target).and_then(|l| l.effects()).is_some_and(|fx| fx.groups().any(|g| g.name == SURFACE_PIN))
 }
 
 /// The frames of the last run, when it still belongs to `layer` of the active comp.
 fn last_frames<'a>(app: &'a EffectcraftApp, comp: &Comp, layer: LayerId) -> Option<(&'a [f64], &'a [FrameSolution])> {
     let r = app.session.surface_last.as_ref()?;
-    let here = Some(r.comp) == app.session.state.active_comp.map(|c| c.0) && r.layer == layer.0 && live_pin(app, comp, LayerId(r.target));
+    let here = Some(r.comp) == app.session.state.active_comp.map(|c| c.0) && r.layer == layer.0 && has_pin(comp, LayerId(r.target));
     here.then_some((&r.times[..], &r.track.frames[..]))
 }
 
@@ -56,7 +54,7 @@ pub(super) fn section(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Pai
     let targets: Vec<(LayerId, String)> = comp.layers.iter().filter(|l| l.id != layer).map(|l| (l.id, l.name.clone())).collect();
     let exists = |id: LayerId| targets.iter().any(|(l, _)| *l == id);
     let target =
-        app.ui.tracker_surface_target.map(LayerId).filter(|&l| exists(l)).or_else(|| app.session.surface_effect.map(|e| e.target).filter(|&l| exists(l)));
+        app.ui.tracker_surface_target.map(LayerId).filter(|&l| exists(l)).or_else(|| targets.iter().find(|(l, _)| has_pin(&comp, *l)).map(|(l, _)| *l));
     let name = target.and_then(|id| targets.iter().find(|(l, _)| *l == id)).map(|(_, n)| n.clone()).unwrap_or_else(|| tr("Choose a layer").to_string());
     let dd = Rect::from_min_size(pos2(field_x, y), vec2(field_w, 20.0));
     let did = egui::Id::unique("tracker-surface-target-dd");
@@ -87,11 +85,15 @@ pub(super) fn section(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Pai
         if running {
             run(app, &ctx, "track.stop", json!({}));
         } else if let Some(target) = target {
-            let update = live_pin(app, &comp, target);
+            let update = has_pin(&comp, target);
             run(app, &ctx, "track.surface", json!({"layer": layer.0, "target": target.0, "mask": mask, "corners": "target", "update": update}));
         }
     }
     y += 32.0;
+    if target.is_some_and(|id| has_pin(&comp, id)) {
+        line(y, tr("Re-run replaces the pin keys. Undo restores."), t.text_faint);
+        y += 16.0;
+    }
 
     let mode = comp.layer(layer).and_then(|l| l.masks()).and_then(|m| m.groups().find(|g| g.uid == mask)).map(|g| g.kind.clone());
     if matches!(mode, Some(GroupKind::Mask { mode, .. }) if mode != MaskMode::None) {
@@ -99,6 +101,18 @@ pub(super) fn section(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Pai
         y += 16.0;
     }
 
+    status(app, p, &comp, layer, rect, y);
+}
+
+/// The status under the controls: the running track's progress, its error, or the last run's frame counts.
+fn status(app: &mut EffectcraftApp, p: &egui::Painter, comp: &Comp, layer: LayerId, rect: Rect, y: f32) {
+    let t = app.tokens;
+    let running = app.session.is_surface_tracking();
+    let x0 = rect.min.x + 10.0;
+    let w = (rect.width() - 20.0).max(120.0);
+    let line = |y: f32, text: &str, col: Color32| {
+        p.text(pos2(x0, y), Align2::LEFT_CENTER, text, Tokens::ui(11.0), col);
+    };
     if let Some(pr) = app.session.surface_progress().filter(|_| running) {
         let bar = Rect::from_min_size(pos2(x0, y), vec2(w, 6.0));
         p.rect_filled(bar, 3.0, t.field_bg);
@@ -106,10 +120,10 @@ pub(super) fn section(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Pai
         p.rect_filled(Rect::from_min_size(bar.min, vec2(w * f.clamp(0.0, 1.0), 6.0)), 3.0, t.accent);
         app.auto.add("tracker.surface.progress", bar, "Surface tracking progress");
         line(y + 18.0, &format!("{} {} / {}", tr("Tracking surface"), pr.done, pr.total), t.text_dim);
-        ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        p.ctx().request_repaint_after(std::time::Duration::from_millis(50));
     } else if let Some(e) = &app.session.surface_error {
         line(y + 8.0, &format!("{} {e}", tr("Surface track failed:")), t.danger);
-    } else if let Some((_, frames)) = last_frames(app, &comp, layer) {
+    } else if let Some((_, frames)) = last_frames(app, comp, layer) {
         // One slice per frame, then the same in words so colour is not the only signal.
         let bar = Rect::from_min_size(pos2(x0, y), vec2(w, 8.0));
         let step = w / frames.len().max(1) as f32;

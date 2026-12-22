@@ -488,6 +488,21 @@ fn surface_track_takes_a_mask_as_the_polygon_and_pins_the_target_where_it_sits()
     assert_eq!(s.active_comp().unwrap().layer(solid).unwrap().effects().unwrap().groups().count(), 1);
 }
 
+// A reopened project has no `surface_effect` in the session; `update` must still find the pin by its name.
+#[test]
+fn surface_update_finds_the_pin_after_a_reopen() {
+    let (mut s, clip, solid) = setup(drifting_wall_frame);
+    let region = [[60.0, 40.0], [260.0, 40.0], [260.0, 200.0], [60.0, 200.0]];
+    let corners = [[110.0, 90.0], [210.0, 90.0], [210.0, 150.0], [110.0, 150.0]];
+    let first = json!({"layer": clip.0, "target": solid.0, "region": region, "corners": corners, "end": 12.0 / FPS as f64, "wait": true});
+    s.execute("track.surface", first.clone()).unwrap();
+    s.surface_effect = None;
+    let mut again = first;
+    again["update"] = json!(true);
+    s.execute("track.surface", again).unwrap();
+    assert_eq!(s.active_comp().unwrap().layer(solid).unwrap().effects().unwrap().groups().count(), 1);
+}
+
 #[test]
 fn surface_track_refuses_a_bad_request_and_a_featureless_polygon() {
     let (mut s, clip, solid) = setup(|_| Image::new(W, H));
