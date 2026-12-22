@@ -709,21 +709,17 @@ fn surface(s: &mut Session, p: &V) -> Result<V> {
     // animates its Opacity (then it stays the user's to decide).
     let animated = comp.layer(target).and_then(|l| l.transform()).and_then(|t| t.get("opacity")).is_some_and(|pr| !pr.keys.is_empty());
     // `update` re-solves a part of the shot into the Corner Pin the last run wrote; the rest stays.
-    let update = if b_p(p, "update").unwrap_or(false) {
-        match s.surface_effect.filter(|e| e.comp == cid && e.target == target).or_else(|| crate::surface_track::pin_of(&s.project, cid, target)) {
-            Some(e) => Some(e),
-            None => return Err(bad(C, "`update`: nothing to update on this target (run track.surface without `update` first)")),
-        }
-    } else {
+    let update = crate::surface_track::pin_of(comp, target).map(|(pin, hid)| (pin.uid, hid));
+    match (b_p(p, "update").unwrap_or(false), update) {
+        (true, None) => return Err(bad(C, "`update`: nothing to update on this target (run track.surface without `update` first)")),
         // A second Corner Pin on top of the first would move the letters twice.
-        let pinned = comp.layer(target).and_then(|l| l.effects()).is_some_and(|fx| fx.groups().any(|g| g.name == crate::surface_track::SURFACE_PIN));
-        if pinned {
+        (false, Some(_)) => {
             return Err(bad(C, "`target` already has a Surface Corner Pin: pass `update: true`, or delete that effect (and its Opacity keys) first"));
         }
-        None
-    };
-    let hide_lost = b_p(p, "hideLost").unwrap_or(update.map_or(!animated, |e| e.hid));
-    let info = crate::surface_track::SurfaceInfo { target, times: times.clone(), hide_lost, update: update.map(|e| e.effect) };
+        _ => {}
+    }
+    let hide_lost = b_p(p, "hideLost").unwrap_or(update.map_or(!animated, |(_, hid)| hid));
+    let info = crate::surface_track::SurfaceInfo { target, times: times.clone(), hide_lost, update: update.map(|(uid, _)| uid) };
     let wait = b_p(p, "wait").unwrap_or(false);
     s.start_surface_track(work, info, wait).map_err(EngineError::Other)?;
     let mut out = json!({"frames": times.len(), "start": times[0].seconds(), "end": times.last().map(|t| t.seconds()), "reference": times[ref_frame].seconds(), "running": s.is_surface_tracking(), "progress": s.surface_progress()});

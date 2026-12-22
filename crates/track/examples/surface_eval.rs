@@ -4,13 +4,17 @@
 //!
 //! `--out` names the results folder (default `results`). `--checks` takes the check points' "not
 //! on a tracker feature" list from another run's folder, so two option sets are scored on the same
-//! points. `<dir>` holds `frames.raw` (rgb24 frames, in the order of
-//! `list.txt`, of the size `segments.json` names; 1920x1080 for a plain list) in `cache/`,
-//! `segments.json` and `list.txt`.
+//! points; options that change which features are picked (`perCell`, `cells`, `analysisSide`) may
+//! then be scored on their own features and look better than they are. `summary.md` is written
+//! only without `--only`.
 //!
-//! The score never uses the trackers' own features: independent check points are found at full
-//! resolution and re-located by local correlation (see `surface::check_points`). A frame whose
-//! points can't be found counts as not verifiable, never as exact.
+//! `<dir>` holds `frames.raw` (rgb24 frames, in the order of `list.txt`, of the size
+//! `segments.json` names; 1920x1080 for a plain list) in `cache/`, `segments.json` and `list.txt`.
+//!
+//! Without `--checks` the score never uses the tracker's own features: independent check points
+//! are found at full resolution and re-located by local correlation (see
+//! `surface::check_points`). A frame whose points can't be found counts as not verifiable, never
+//! as exact.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -306,7 +310,10 @@ fn main() {
             make_video(&mut foot, &res, si, seg, &target, &s_old, &s_new);
         }
     }
-    std::fs::write(res.join("summary.md"), &md).expect("summary");
+    // Runs of one clip share the folder: each would leave a summary of its own clip only.
+    if only.is_none() {
+        std::fs::write(res.join("summary.md"), &md).expect("summary");
+    }
     println!("{md}");
 }
 

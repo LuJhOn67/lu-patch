@@ -299,7 +299,6 @@ impl Session {
         self.stop_surface_track();
         self.surface_job = None;
         self.surface_last = None;
-        self.surface_effect = None;
         self.stop_warp();
         self.warp_job = None;
         self.warp_pending.clear();

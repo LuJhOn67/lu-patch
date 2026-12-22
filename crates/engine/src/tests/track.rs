@@ -472,35 +472,58 @@ fn surface_track_takes_a_mask_as_the_polygon_and_pins_the_target_where_it_sits()
         .execute("track.surface", json!({"layer": clip.0, "target": solid.0, "mask": mask, "corners": "target", "end": 12.0 / FPS as f64, "wait": true}))
         .unwrap();
     assert_eq!(r["frames"], 13, "{r}");
-    let fx = s.active_comp().unwrap().layer(solid).unwrap().effects().unwrap().groups().next().unwrap().clone();
     // The 100 x 100 solid sits at (110, 70): on the reference frame it must not move, later it follows the wall.
-    let ul = fx.get("ul").unwrap();
-    for f in [0, 12] {
-        let want = drifting_wall(f).apply([110.0, 70.0]);
-        let got = ul.value_at(frame_time(f)).as_vec2();
-        assert!(dist([got[0] + 110.0, got[1] + 70.0], want) < 1.0, "frame {f}: {got:?} vs {want:?}");
-    }
+    let follows_the_wall = |s: &Session| {
+        let fx = s.active_comp().unwrap().layer(solid).unwrap().effects().unwrap().groups().next().unwrap().clone();
+        for f in [0, 12] {
+            let want = drifting_wall(f).apply([110.0, 70.0]);
+            let got = fx.get("ul").unwrap().value_at(frame_time(f)).as_vec2();
+            assert!(dist([got[0] + 110.0, got[1] + 70.0], want) < 1.0, "frame {f}: {got:?} vs {want:?}");
+        }
+    };
+    follows_the_wall(&s);
     // A second run must not stack a second Corner Pin; with `update` it solves into the same one.
     let mut again = json!({"layer": clip.0, "target": solid.0, "mask": mask, "corners": "target", "end": 12.0 / FPS as f64, "wait": true});
     assert!(s.execute("track.surface", again.clone()).is_err(), "stacked a second Corner Pin");
+    // From another frame the letters stay where the pin holds them, not where the layer first sat.
     again["update"] = json!(true);
+    again["ref"] = json!(12.0 / FPS as f64);
     s.execute("track.surface", again).unwrap();
+    assert_eq!(s.active_comp().unwrap().layer(solid).unwrap().effects().unwrap().groups().count(), 1);
+    follows_the_wall(&s);
+}
+
+// The pin is found in the project, so an undo that brings an older one back can still be updated.
+#[test]
+fn surface_update_works_on_a_pin_an_undo_brought_back() {
+    let (mut s, clip, solid) = setup(drifting_wall_frame);
+    let region = [[60.0, 40.0], [260.0, 40.0], [260.0, 200.0], [60.0, 200.0]];
+    let mut run = json!({"layer": clip.0, "target": solid.0, "region": region, "end": 12.0 / FPS as f64, "wait": true});
+    s.execute("track.surface", run.clone()).unwrap();
+    s.execute("effect.removeAll", json!({"layers": [solid.0]})).unwrap();
+    s.execute("track.surface", run.clone()).unwrap();
+    s.execute("edit.undo", json!({"steps": 2})).unwrap();
+    run["update"] = json!(true);
+    s.execute("track.surface", run).unwrap();
     assert_eq!(s.active_comp().unwrap().layer(solid).unwrap().effects().unwrap().groups().count(), 1);
 }
 
-// A reopened project has no `surface_effect` in the session; `update` must still find the pin by its name.
 #[test]
-fn surface_update_finds_the_pin_after_a_reopen() {
+fn surface_update_leaves_the_users_own_fade_alone() {
     let (mut s, clip, solid) = setup(drifting_wall_frame);
+    s.execute("prop.toggleKey", json!({"layer": solid.0, "path": "transform/opacity"})).unwrap();
+    s.execute("prop.set", json!({"layer": solid.0, "path": "transform/opacity", "value": 0.0})).unwrap();
+    s.execute("time.set", json!({"frame": 8})).unwrap();
+    s.execute("prop.set", json!({"layer": solid.0, "path": "transform/opacity", "value": 100.0})).unwrap();
+    let keys = |s: &Session| s.active_comp().unwrap().layer(solid).unwrap().transform().unwrap().get("opacity").unwrap().keys.clone();
+    let fade = keys(&s);
+    assert_eq!(fade.len(), 2);
     let region = [[60.0, 40.0], [260.0, 40.0], [260.0, 200.0], [60.0, 200.0]];
-    let corners = [[110.0, 90.0], [210.0, 90.0], [210.0, 150.0], [110.0, 150.0]];
-    let first = json!({"layer": clip.0, "target": solid.0, "region": region, "corners": corners, "end": 12.0 / FPS as f64, "wait": true});
-    s.execute("track.surface", first.clone()).unwrap();
-    s.surface_effect = None;
-    let mut again = first;
-    again["update"] = json!(true);
-    s.execute("track.surface", again).unwrap();
-    assert_eq!(s.active_comp().unwrap().layer(solid).unwrap().effects().unwrap().groups().count(), 1);
+    let mut run = json!({"layer": clip.0, "target": solid.0, "region": region, "end": 12.0 / FPS as f64, "wait": true});
+    s.execute("track.surface", run.clone()).unwrap();
+    run["update"] = json!(true);
+    s.execute("track.surface", run).unwrap();
+    assert_eq!(keys(&s), fade);
 }
 
 #[test]
@@ -530,18 +553,18 @@ fn surface_track_hides_the_letters_while_the_wall_is_out_of_sight_and_reports_a_
     let region = [[60.0, 40.0], [260.0, 40.0], [260.0, 200.0], [60.0, 200.0]];
     let corners = [[110.0, 90.0], [210.0, 90.0], [210.0, 150.0], [110.0, 150.0]];
     let pins = json!([{"time": 6.0 / FPS as f64, "corners": corners}]);
-    let r = s
-        .execute(
-            "track.surface",
-            json!({"layer": clip.0, "target": solid.0, "region": region, "corners": corners, "pins": pins, "end": 12.0 / FPS as f64, "wait": true}),
-        )
-        .unwrap();
+    let mut run = json!({"layer": clip.0, "target": solid.0, "region": region, "corners": corners, "pins": pins, "end": 12.0 / FPS as f64, "wait": true});
+    let r = s.execute("track.surface", run.clone()).unwrap();
     assert_eq!(r["summary"]["skippedPins"][0]["frame"], 6, "{r}");
     let l = s.active_comp().unwrap().layer(solid).unwrap().clone();
     let opacity = l.transform().unwrap().get("opacity").unwrap();
     assert!(opacity.value_at(frame_time(6)).as_f64() < 1.0, "the letters stay visible in the blackout");
     assert!(opacity.value_at(frame_time(2)).as_f64() > 99.0, "the letters are hidden where the wall is followed");
     assert!(opacity.keys.len() < 10, "a key on every frame: {}", opacity.keys.len());
+    // An update knows those keys as the tracker's own and writes them again.
+    run["update"] = json!(true);
+    s.execute("track.surface", run).unwrap();
+    assert_eq!(s.active_comp().unwrap().layer(solid).unwrap().transform().unwrap().get("opacity").unwrap().keys, opacity.keys);
 }
 
 #[test]

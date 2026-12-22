@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use effectcraft_keyframe::{Keyframe, Value};
-use effectcraft_project::{ItemId, LayerId, Project, PropGroup, Uid};
+use effectcraft_project::{Comp, ItemId, Layer, LayerId, Project, PropGroup, Uid};
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, Renderer};
 use effectcraft_time::Tick;
 use effectcraft_track::surface::{FrameStatus, SurfaceOptions, SurfaceSetup, SurfaceTrack, track_surface};
@@ -41,25 +41,21 @@ pub struct SurfaceInfo {
 /// Name of the Corner Pin a surface track adds. A second run finds it and refuses to stack another.
 pub const SURFACE_PIN: &str = "Surface Corner Pin";
 
-/// The Corner Pin the last successful run wrote, so a later run can re-solve a part of the shot
-/// into it.
-#[derive(Clone, Copy, Debug)]
-pub struct SurfaceEffect {
-    pub comp: ItemId,
-    pub target: LayerId,
-    pub effect: Uid,
-    /// That run also keyed the target's Opacity to hide the letters.
-    pub hid: bool,
+/// The Corner Pin a surface track wrote on `target` (found by its name, so also after a reopen or
+/// an undo), and whether that run hid the letters with Opacity keys.
+pub(crate) fn pin_of(comp: &Comp, target: LayerId) -> Option<(&PropGroup, bool)> {
+    let layer = comp.layer(target)?;
+    let pin = layer.effects()?.groups().find(|g| g.name == SURFACE_PIN)?;
+    Some((pin, hides_letters(layer, comp.frame_duration())))
 }
 
-/// The Corner Pin a surface track wrote on `target`, found by its name: it survives a reopen,
-/// unlike `Session::surface_effect`. Opacity counts as hiding letters only when it has a 0 key
-/// (what a hiding run writes); a shot whose own animation fades to 0 is taken for one too.
-pub(crate) fn pin_of(p: &Project, cid: ItemId, target: LayerId) -> Option<SurfaceEffect> {
-    let layer = p.comp(cid)?.layer(target)?;
-    let effect = layer.effects()?.groups().find(|g| g.name == SURFACE_PIN)?.uid;
-    let hid = layer.transform().and_then(|t| t.get("opacity")).is_some_and(|pr| pr.keys.iter().any(|k| k.value == Value::Scalar(0.0)));
-    Some(SurfaceEffect { comp: cid, target, effect, hid })
+/// Whether the Opacity keys of `layer` are the ones a hiding run writes: 0 or the property's own
+/// value, stepping between them within one frame. Anything else (a fade) is the user's.
+fn hides_letters(layer: &Layer, frame: Tick) -> bool {
+    let Some(pr) = layer.transform().and_then(|t| t.get("opacity")).filter(|pr| pr.keys.len() > 1) else { return false };
+    let step = (layer.layer_time(frame) - layer.layer_time(Tick::ZERO)).seconds().abs() * 1.5;
+    pr.keys.iter().all(|k| k.value == Value::Scalar(0.0) || k.value == pr.value)
+        && pr.keys.windows(2).all(|w| w[0].value == w[1].value || (w[1].time - w[0].time).seconds() <= step)
 }
 
 /// The whole result, or nothing (cancelled, or no detail inside the polygon).
@@ -177,20 +173,30 @@ pub(crate) fn mask_region(p: &Project, cid: ItemId, layer: LayerId, mask: Option
     Some(crate::mask_track::flatten(&path, 8))
 }
 
-/// Where `target` sits at comp time `t`, as a quad (UL, UR, LR, LL) in the pixels of `source`.
+/// Where `target` is seen at comp time `t`, as a quad (UL, UR, LR, LL) in the pixels of `source`:
+/// where its surface pin holds it, else its own outline.
 pub(crate) fn target_quad(p: &Project, cid: ItemId, source: LayerId, target: LayerId, t: Tick) -> Option<Vec<[f64; 2]>> {
     let comp = p.comp(cid)?;
     let (source, target) = (comp.layer(source)?, comp.layer(target)?);
     let ctx = EvalCtx::new(p, cid, comp, t);
     let into_source = ctx.layer_to_comp(source).0.inverse()?;
     let into_comp = ctx.effect_to_comp(target);
-    let [w, h] = effectcraft_render::effect_bounds(p, comp, target).0;
-    Some([[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]].map(|q| apply_m(&into_source, apply_m(&into_comp, q))).to_vec())
+    let quad = match pin_of(comp, target.id) {
+        Some((pin, _)) => {
+            let corner = |m| if let Some(Value::Vec2(v)) = ctx.group_value(target, pin, m) { Some(v) } else { None };
+            [corner("ul")?, corner("ur")?, corner("lr")?, corner("ll")?]
+        }
+        None => {
+            let [w, h] = effectcraft_render::effect_bounds(p, comp, target).0;
+            [[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]]
+        }
+    };
+    Some(quad.map(|q| apply_m(&into_source, apply_m(&into_comp, q))).to_vec())
 }
 
 /// Key a Corner Pin (and with `hide_lost` the Opacity) of `target` from a finished track.
 /// Corners are source-layer pixels; the Corner Pin works in the target's effect space.
-pub(crate) fn write_track(p: &mut Project, cid: ItemId, source: LayerId, info: &SurfaceInfo, track: &SurfaceTrack) -> Result<(usize, Uid), String> {
+pub(crate) fn write_track(p: &mut Project, cid: ItemId, source: LayerId, info: &SurfaceInfo, track: &SurfaceTrack) -> Result<usize, String> {
     if let Some(effect) = info.update {
         clear_range(p, cid, info, effect, track)?;
     }
@@ -235,19 +241,14 @@ pub(crate) fn write_track(p: &mut Project, cid: ItemId, source: LayerId, info: &
             }
         }
     };
-    let effect = match info.update {
-        Some(u) => {
-            put(fx.find_group_mut(u).ok_or("the Corner Pin of the last run is gone (run again without `update`)")?);
-            u
-        }
+    match info.update {
+        Some(u) => put(fx.find_group_mut(u).ok_or("the Corner Pin of the last run is gone (run again without `update`)")?),
         None => {
             let mut g = effectcraft_effects::instantiate(spec, &mut effectcraft_project::build::Ids(&mut next), SURFACE_PIN, size);
             put(&mut g);
-            let u = g.uid;
             fx.children.push(g.into());
-            u
         }
-    };
+    }
     // Only the edges of each hidden stretch are keyed (and the ends): a key on every frame would
     // bury the layer's own Opacity animation under copies of itself.
     let n = visibility.len();
@@ -261,7 +262,7 @@ pub(crate) fn write_track(p: &mut Project, cid: ItemId, source: LayerId, info: &
         }
     }
     p.next_id = next;
-    Ok((corner_keys.len(), effect))
+    Ok(corner_keys.len())
 }
 
 impl Session {
@@ -318,7 +319,7 @@ impl Session {
         self.surface_error = st.error.clone();
         if let Some(track) = track.filter(|_| !st.cancelled) {
             match write_track(Arc::make_mut(&mut self.project), job.comp, job.layer, &job.info, &track) {
-                Ok((keyed, effect)) => {
+                Ok(keyed) => {
                     let lost = track.frames.iter().filter(|f| !f.visible).count();
                     msg = format!("Tracked the surface over {} frame(s) in {:.1} s: {keyed} keyed, {lost} not trustworthy", track.frames.len(), st.elapsed);
                     if !track.skipped_pins.is_empty() {
@@ -331,7 +332,6 @@ impl Session {
                         times: job.info.times.iter().map(|t| t.seconds()).collect(),
                         track,
                     });
-                    self.surface_effect = Some(SurfaceEffect { comp: job.comp, target: job.info.target, effect, hid: job.info.hide_lost });
                     self.bump();
                 }
                 Err(e) => {
