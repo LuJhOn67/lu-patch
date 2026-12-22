@@ -1,8 +1,12 @@
 //! Measure the planar surface tracker against the old mask tracker on real footage.
 //!
-//! `surface_eval <dir> [--video]` where `<dir>` holds `frames.raw` (rgb24 frames, in the order of
+//! `surface_eval <dir> [--video] [--only N] [--options JSON] [--out NAME] [--checks NAME]`
+//!
+//! `--out` names the results folder (default `results`). `--checks` takes the check points' "not
+//! on a tracker feature" list from another run's folder, so two option sets are scored on the same
+//! points. `<dir>` holds `frames.raw` (rgb24 frames, in the order of
 //! `list.txt`, of the size `segments.json` names; 1920x1080 for a plain list) in `cache/`,
-//! `segments.json` and `list.txt`. Writes `results/`.
+//! `segments.json` and `list.txt`.
 //!
 //! The score never uses the trackers' own features: independent check points are found at full
 //! resolution and re-located by local correlation (see `surface::check_points`). A frame whose
@@ -206,7 +210,9 @@ fn main() {
         index: list.iter().enumerate().map(|(i, n)| (*n, i)).collect(),
         cache: vec![],
     };
-    let res = dir.join("results");
+    let arg = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));
+    let res = dir.join(arg("--out").map_or("results", String::as_str));
+    let checks = arg("--checks").map(|n| dir.join(n));
     std::fs::create_dir_all(&res).expect("results dir");
     let mut md = String::from(
         "| clip | method | frames | valid % | false lock | median slip (px) | p95 slip (px) | longest outage | recovery frames |\n|---|---|---|---|---|---|---|---|---|\n",
@@ -253,7 +259,14 @@ fn main() {
         let new_poses: Vec<(bool, String, Homography, [[f64; 2]; 4])> =
             track.frames.iter().map(|f| (f.visible, format!("{:?}", f.status).to_lowercase(), Homography(f.homography), f.corners)).collect();
         // Independent check points on the reference frame.
-        let mut cps = check_points(&first, [0.0; 2], &seg.region, &track.ref_features, 6.0, 120);
+        let avoid = match &checks {
+            Some(d) => {
+                let other = std::fs::read_to_string(d.join(format!("surface_{si}.json"))).expect("--checks: run that folder first");
+                serde_json::from_str::<SurfaceTrack>(&other).expect("--checks: a surface_N.json").ref_features
+            }
+            None => track.ref_features.clone(),
+        };
+        let mut cps = check_points(&first, [0.0; 2], &seg.region, &avoid, 6.0, 120);
         cps.retain(|c| !excluded(&excl, c.pos));
         let s_old = score(&mut foot, seg, &cps, &old_poses);
         let s_new = score(&mut foot, seg, &cps, &new_poses);
