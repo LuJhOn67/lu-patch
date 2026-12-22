@@ -400,7 +400,7 @@ fn mask_mode(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, p
         let r = Rect::from_min_size(pos2(bx, y), vec2(30.0, 22.0));
         let resp = ui.interact(r, egui::Id::unique(("tracker-mask-track", id)), Sense::click()).on_hover_text(tip);
         let stop = running && running_dir == Some(dir) && !frame;
-        let on = !running || stop;
+        let on = (!running || stop) && !app.session.is_surface_tracking();
         p.rect_filled(r, 4.0, if resp.hovered() && on { t.hover } else { t.field_bg });
         p.rect_stroke(r, 4.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
         analyze_glyph(p, r, fwd, frame, stop, if on { t.text } else { t.text_faint });
@@ -458,6 +458,7 @@ fn mask_mode(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, p
         };
         p.text(pos2(x0, y + 8.0), Align2::LEFT_CENTER, hint, Tokens::ui(11.0), t.text_faint);
     }
+    super::surface_tracker::section(app, ui, p, rect, y + 30.0, layer, mask);
 }
 
 // dialogs
