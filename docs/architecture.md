@@ -98,9 +98,10 @@ anything is written (JSON can't hold NaN or infinity), and files are written ato
 a file that a newer EffectCraft saved shows a warning: fields this version doesn't know are
 dropped if it saves the project. Save, Save As, Save a Copy and Increment and Save keep the
 file's format (`.ecprojx` stays XML). Next to `savedBy` the file records the active comp and the
-open comp tabs (`activeComp`, `openComps`), which opening restores; they are editor state, not
-part of `Project`, so older files (and ids that no longer name a comp) open on the first comp and
-older versions ignore them.
+open comp tabs (`activeComp`, `openComps`), and each comp's 3D views with the view layout
+(`views3d`, `viewLayout`), which opening restores; they are editor state, not part of `Project`,
+so older files (and ids that no longer name a comp) open on the first comp and older versions
+ignore them.
 
 `schema` changes when a saved value changes meaning; a project from an older schema is converted
 when it is opened (`effectcraft_engine::upgrade_effects`, which also refreshes effect instances
@@ -582,8 +583,10 @@ one with **Preserve resolution when nested** renders at full size inside a comp 
 resolution (the buffer's scale places it).
 
 **Motion blur** has one gate, `Renderer::mb_on`: the render options (Render Settings ▸ Motion
-Blur, previews), the comp's switch and the layer's switch, limited by the precomp layers above
-when switches affect nested comps. Layer motion, mask motion blur (the comp's Samples Per Frame,
+Blur, previews), the comp's Enable Motion Blur switch in effect and the layer's own switch. When
+switches affect nested comps, a nested comp follows the containing comp's switch (recursively)
+instead of its own; the precomp layer's switch blurs only the precomp's own motion, never gates
+the nested layers. Layer motion, mask motion blur (the comp's Samples Per Frame,
 four in Draft), effects that read the shutter and Advanced 3D all follow it, and the layer cache
 key of a layer with masks or effects records it.
 
