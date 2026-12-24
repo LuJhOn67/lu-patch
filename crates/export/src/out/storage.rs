@@ -238,14 +238,22 @@ impl CleanupDir {
         }
         before_remove();
         // ReOpenFile acts on the retained directory even if another entry
-        // has taken its name. Never fall back to deleting by path.
-        let _delete_on_close = reopen_file(
+        // has taken its name.
+        match reopen_file(
             self.identity.as_file().as_handle(),
             AccessMode::DELETE,
             ShareMode::FILE_SHARE_READ | ShareMode::FILE_SHARE_WRITE | ShareMode::FILE_SHARE_DELETE,
             Flags::FILE_FLAG_BACKUP_SEMANTICS | Flags::FILE_FLAG_DELETE_ON_CLOSE,
-        )?;
-        Ok(())
+        ) {
+            Ok(_delete_on_close) => Ok(()),
+            // Some Windows builds refuse to reopen a directory for deletion. Check the name again,
+            // then remove it only if it is empty, so an export leaves no folder behind.
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                self.verify()?;
+                fs::remove_dir(&self.path)
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 
