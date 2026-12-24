@@ -476,39 +476,41 @@ pub(crate) struct Nvenc {
     p010: Vec<u8>,
 }
 
+/// The command line: raw frames on standard input, the elementary stream on standard output.
+fn ffmpeg_args(w: u32, h: u32, rate: FrameRate, s: &Settings, codes: &Codes) -> Vec<String> {
+    let pix = if s.bits > 8 { "p010le" } else { "yuv420p" };
+    // Said of the frames going in as well as the stream coming out: ffmpeg converts the colours
+    // when only the output is tagged.
+    let (matrix, primaries, transfer) = (codes.matrix.to_string(), codes.primaries.to_string(), codes.transfer.to_string());
+    let color = ["-color_range", "tv", "-colorspace", &matrix, "-color_primaries", &primaries, "-color_trc", &transfer];
+    let mut args: Vec<String> = Vec::new();
+    let mut a = |xs: &[&str]| args.extend(xs.iter().map(|x| x.to_string()));
+    a(&["-hide_banner", "-loglevel", "error"]);
+    a(&color);
+    a(&["-f", "rawvideo", "-pix_fmt", pix, "-s", &format!("{w}x{h}"), "-framerate", &format!("{}/{}", rate.num, rate.den), "-i", "pipe:0"]);
+    a(&["-c:v", s.codec.encoder(), "-preset", "p5", "-tune", "hq"]);
+    match s.codec {
+        Codec::H264 => a(&["-profile:v", "high", "-aud", "1"]),
+        Codec::Hevc => a(&["-profile:v", if s.bits > 8 { "main10" } else { "main" }, "-aud", "1"]),
+        Codec::Av1 => {}
+    }
+    match s.rate {
+        Rate::Bitrate(k) => a(&["-rc", "vbr", "-b:v", &format!("{k}k"), "-maxrate", &format!("{}k", k * 3 / 2), "-bufsize", &format!("{}k", k * 2)]),
+        Rate::Qp(q) => a(&["-rc", "constqp", "-qp", &q.to_string()]),
+    }
+    a(&["-bf", "0", "-g", &s.keyint.max(1).to_string(), "-delay", "0", "-rc-lookahead", "0", "-zerolatency", "1"]);
+    a(&color);
+    a(&["-flush_packets", "1", "-f", s.codec.muxer(), "pipe:1"]);
+    args
+}
+
 impl Nvenc {
     pub(crate) fn new(w: u32, h: u32, rate: FrameRate, s: Settings, codes: Codes) -> Result<Nvenc> {
         if !w.is_multiple_of(2) || !h.is_multiple_of(2) {
             return Err(ExportError::Unsupported("NVENC needs an even frame size".into()));
         }
         let ffmpeg = std::env::var("EFFECTCRAFT_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
-        let pix = if s.bits > 8 { "p010le" } else { "yuv420p" };
-        let mut args: Vec<String> = Vec::new();
-        let mut a = |xs: &[&str]| args.extend(xs.iter().map(|x| x.to_string()));
-        a(&["-hide_banner", "-loglevel", "error"]);
-        a(&["-f", "rawvideo", "-pix_fmt", pix, "-s", &format!("{w}x{h}"), "-framerate", &format!("{}/{}", rate.num, rate.den), "-i", "pipe:0"]);
-        a(&["-c:v", s.codec.encoder(), "-preset", "p5", "-tune", "hq"]);
-        match s.codec {
-            Codec::H264 => a(&["-profile:v", "high", "-aud", "1"]),
-            Codec::Hevc => a(&["-profile:v", if s.bits > 8 { "main10" } else { "main" }, "-aud", "1"]),
-            Codec::Av1 => {}
-        }
-        match s.rate {
-            Rate::Bitrate(k) => a(&["-rc", "vbr", "-b:v", &format!("{k}k"), "-maxrate", &format!("{}k", k * 3 / 2), "-bufsize", &format!("{}k", k * 2)]),
-            Rate::Qp(q) => a(&["-rc", "constqp", "-qp", &q.to_string()]),
-        }
-        a(&["-bf", "0", "-g", &s.keyint.max(1).to_string(), "-delay", "0", "-rc-lookahead", "0", "-zerolatency", "1"]);
-        a(&[
-            "-color_range",
-            "tv",
-            "-colorspace",
-            &codes.matrix.to_string(),
-            "-color_primaries",
-            &codes.primaries.to_string(),
-            "-color_trc",
-            &codes.transfer.to_string(),
-        ]);
-        a(&["-flush_packets", "1", "-f", s.codec.muxer(), "pipe:1"]);
+        let args = ffmpeg_args(w, h, rate, &s, &codes);
         let mut child = Command::new(&ffmpeg)
             .args(&args)
             .stdin(Stdio::piped())
@@ -766,5 +768,19 @@ mod tests {
             assert!(samples.iter().all(|(d, _)| (d[0] >> 3) & 0x0f != 2), "chunk {chunk}");
         }
         assert_eq!(av1_seq_fields(&seq), Some((0, 8, true)));
+    }
+
+    #[test]
+    fn frames_going_in_carry_the_same_colour_tags_as_the_stream() {
+        let s = Settings { codec: Codec::H264, bits: 8, rate: Rate::Bitrate(20_000), keyint: 30 };
+        let codes = Codes { primaries: 9, transfer: 16, matrix: 9 };
+        let args = ffmpeg_args(64, 64, FrameRate::new(30, 1), &s, &codes);
+        let input = args.iter().position(|a| a == "-i").unwrap();
+        let tags = |part: &[String]| {
+            ["-color_range", "-colorspace", "-color_primaries", "-color_trc"].map(|t| part.windows(2).find(|p| p[0] == t).map(|p| p[1].clone()))
+        };
+        let (before, after) = args.split_at(input);
+        assert_eq!(tags(before), tags(after));
+        assert!(tags(before).iter().all(Option::is_some));
     }
 }
