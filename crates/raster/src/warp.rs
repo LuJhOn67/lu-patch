@@ -98,6 +98,15 @@ fn same_side_of_horizon(m: &Mat3, w: f64, h: f64) -> bool {
     ks.iter().all(|&v| v > 1e-12) || ks.iter().all(|&v| v < -1e-12)
 }
 
+/// The pixel box a `src` (width, height) image mapped by `m` can cover on a `dst` canvas, shared
+/// with the GPU path. The box of the mapped corners holds the image only when no corner lies past
+/// the horizon of a projective map; otherwise every destination pixel is a candidate.
+pub fn warp_area(m: &Mat3, src: [u32; 2], dst: [u32; 2]) -> Rect {
+    let (w, h) = (f64::from(src[0]), f64::from(src[1]));
+    let full = Rect::from_size(f64::from(dst[0]), f64::from(dst[1]));
+    if m.is_affine() || same_side_of_horizon(m, w, h) { m.map_rect(&Rect::from_size(w, h)).inflate(1.0).round_out().intersect(&full) } else { full }
+}
+
 /// Bilinear blend of four taps (same operation order as [`Image::sample_bilinear`]).
 #[inline(always)]
 fn bilerp(a: Px, b: Px, c: Px, d: Px, tx: f32, ty: f32) -> Px {
@@ -369,16 +378,7 @@ fn composite_warp_impl(
         img = &level_img;
         inv = Mat3::scale(vec2(f, f)) * inv;
     }
-    let src_rect = Rect::from_size(src.width as f64, src.height as f64);
-    // The box of the mapped corners is the image's box only when no corner lies past the horizon
-    // of a projective map; otherwise every destination pixel is a candidate.
-    let bounds = if m.is_affine() || same_side_of_horizon(m, src.width as f64, src.height as f64) {
-        m.map_rect(&src_rect).inflate(1.0).round_out()
-    } else {
-        Rect::from_size(dst.width as f64, dst.height as f64)
-    };
-    let full = Rect::from_size(dst.width as f64, dst.height as f64);
-    let mut area = bounds.intersect(&full);
+    let mut area = warp_area(m, [src.width, src.height], [dst.width, dst.height]);
     if let Some(c) = opts.clip {
         area = area.intersect(&c);
     }

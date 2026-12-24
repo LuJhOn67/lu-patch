@@ -36,10 +36,10 @@ fn kind_color(s: FrameStatus, t: &Tokens) -> Color32 {
     }
 }
 
-pub(super) fn section(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect, mut y: f32, layer: LayerId, mask: Uid) {
+pub(super) fn section(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, rect: Rect, mut y: f32, layer: LayerId, mask: Uid) -> f32 {
     let t = app.tokens;
     let ctx = ui.ctx().clone();
-    let Some(comp) = app.session.active_comp_arc() else { return };
+    let Some(comp) = app.session.active_comp_arc() else { return y };
     let x0 = rect.min.x + 10.0;
     let w = (rect.width() - 20.0).max(120.0);
     let field_x = x0 + 100.0;
@@ -102,6 +102,8 @@ pub(super) fn section(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Pai
     }
 
     status(app, p, &comp, layer, rect, y);
+    // The tallest status is three lines.
+    y + 44.0
 }
 
 /// The status under the controls: the running track's progress, its error, or the last run's frame counts.

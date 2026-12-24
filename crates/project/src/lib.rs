@@ -12,6 +12,7 @@ pub mod dolby_vision;
 pub mod essential;
 mod file_check;
 pub mod limits;
+pub mod matchnames;
 pub mod props;
 pub mod render_queue;
 pub mod render_templates;
@@ -40,7 +41,7 @@ mod layers;
 mod reach;
 mod settings;
 
-pub use comp::{Comp, Guide, Renderer, Resolution};
+pub use comp::{Comp, CompIds, Guide, Renderer, Resolution, assign_comp_ids};
 pub use footage::{
     AlphaMode, CineonSettings, CineonUnits, FieldOrder, Footage, FootageKind, PCRAFT_MAX_INPUT, Proxy, Solid, SourceLayer, VIDEO_EXTENSIONS, cineon_log_to_lin,
 };
@@ -76,6 +77,10 @@ pub struct Project {
     /// saved: a project that is opened starts with new ones.
     #[serde(skip)]
     pub instance_ids: essential::InstanceIds,
+    /// The identities of the compositions in this state ([`CompIds`]). Not saved: a project that
+    /// is opened starts with new ones.
+    #[serde(skip)]
+    pub comp_ids: CompIds,
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 //! `effectcraft-render` and returns a new image (GPU images are immutable).
 
 use effectcraft_color::{BlendMode, Conversion};
-use effectcraft_geom::{Mat3, Rect, vec2};
+use effectcraft_geom::{Mat3, vec2};
 use effectcraft_project::MatteKind;
 use effectcraft_raster::Sampling;
 
@@ -75,8 +75,7 @@ fn warp_into(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOp
         }
         inv = Mat3::scale(vec2(f, f)) * inv;
     }
-    let bounds = m.map_rect(&Rect::from_size(src.width as f64, src.height as f64)).inflate(1.0).round_out();
-    let area = bounds.intersect(&Rect::from_size(dst.width as f64, dst.height as f64));
+    let area = effectcraft_raster::warp_area(m, [src.width, src.height], [dst.width, dst.height]);
     if area.is_empty() {
         return None;
     }

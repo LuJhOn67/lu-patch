@@ -144,6 +144,11 @@ pub struct Session {
     /// A save whose post-write check failed: the first observation of this path must be reported
     /// as an external change, never adopted as the baseline.
     pub project_stamp_unverified: bool,
+    /// `path` as last opened or saved, with the file it led to then (as the footage paths are
+    /// resolved against): itself, or the file at the end of its symbolic links. Save refuses to write that path
+    /// when it now leads to another file (#2873): the project would replace a file it never
+    /// came from. `None` for a project that has no file yet.
+    pub project_document: Option<(String, String)>,
     pub state: EditorState,
     pub services: Arc<dyn Services>,
     pub footage: Arc<dyn FootageSource>,
@@ -179,8 +184,6 @@ pub struct Session {
     pub surface_last: Option<surface_track::SurfaceReport>,
     /// Why the last Planar Surface track wrote nothing (`None` after a success).
     pub surface_error: Option<String>,
-    /// The Corner Pin the last successful surface track wrote (what `track.surface` `update` replaces).
-    pub surface_effect: Option<surface_track::SurfaceEffect>,
     /// The running (or finished, not yet polled) Warp Stabilizer analysis.
     pub warp_job: Option<warp::WarpJob>,
     /// Warp Stabilizers waiting for (re-)analysis: (comp, layer, effect uid).
@@ -474,6 +477,7 @@ impl Default for Session {
             path: None,
             project_stamp: None,
             project_stamp_unverified: false,
+            project_document: None,
             state: EditorState { view_layout: 1, ..Default::default() },
             services: Arc::new(FsServices),
             footage: Arc::new(NoFootage),
@@ -492,7 +496,6 @@ impl Default for Session {
             surface_job: None,
             surface_last: None,
             surface_error: None,
-            surface_effect: None,
             warp_job: None,
             warp_pending: vec![],
             camera_job: None,

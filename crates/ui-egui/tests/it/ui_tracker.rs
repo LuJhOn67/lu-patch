@@ -155,7 +155,7 @@ fn click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
 /// shows its frame counts in the panel and a grid in the viewer.
 #[test]
 fn surface_pin_section_runs_the_command_and_shows_the_result() {
-    use effectcraft_engine::surface_track::{SurfaceEffect, SurfaceReport};
+    use effectcraft_engine::surface_track::SurfaceReport;
     use effectcraft_engine::track::surface::{FrameSolution, FrameStatus, SurfaceTrack};
 
     let mut app = app();
@@ -209,7 +209,6 @@ fn surface_pin_section_runs_the_command_and_shows_the_result() {
         homography: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
     };
     let fd = s.active_comp().unwrap().frame_duration().seconds();
-    s.surface_effect = Some(SurfaceEffect { comp, target, effect, hid: false });
     s.surface_last = Some(SurfaceReport {
         comp: comp.0,
         layer: plate.0,
